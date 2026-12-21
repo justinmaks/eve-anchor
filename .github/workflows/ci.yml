@@ -51,9 +51,10 @@ jobs:
           if ($out -match 'TestPilot') { throw "release build treats fake-eve as an EVE client" }
           $ver = & target/release/anchor.exe --version | Out-String
           if ($ver -match 'TEST BUILD') { throw "release build has the fake-eve feature" }
-      # Performance gates (plan 2.2): startup, idle CPU and memory with eight
-      # fake clients, on an optimised test build. Runs after the release
-      # check because it rebuilds target/release/anchor.exe as a test build.
+      # Performance gates (plan 2.2): idle CPU and memory with eight fake
+      # clients, on an optimised test build; startup time is printed only.
+      # Runs after the release check because it rebuilds
+      # target/release/anchor.exe as a test build.
       - run: cargo build --release -p fake-eve --locked
       - run: cargo test --release -p anchor --features fake-eve --locked --test perf_gates -- --nocapture
 

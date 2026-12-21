@@ -95,8 +95,8 @@ cargo test -p anchor --features fake-eve --test fake_eve_e2e
 The `fake-eve` feature is for tests only; release builds never enable it
 (CI and the compliance script check this).
 
-Performance gates (startup, idle CPU, memory with eight fake clients) run
-in CI on an optimised build:
+Performance gates (idle CPU and memory with eight fake clients; startup
+time is printed, not gated) run in CI on an optimised build:
 
 ```powershell
 cargo build --release -p fake-eve

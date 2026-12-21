@@ -8,8 +8,9 @@
 - End-to-end against `fake-eve.exe`: detection, renames, saved thumbnail
   placement, settings hot-reload, clients closing
   (`crates/app/tests/fake_eve_e2e.rs`).
-- Performance gates with eight fake clients on an optimised build: startup,
-  idle CPU, working set (`crates/app/tests/perf_gates.rs`).
+- Performance gates with eight fake clients on an optimised build: idle
+  CPU and working set; startup time is printed but not gated, since it
+  varies with load on shared CI machines (`crates/app/tests/perf_gates.rs`).
 - Compliance deny-list, clippy with and without test features, and a check
   that release builds ignore fake clients.
 

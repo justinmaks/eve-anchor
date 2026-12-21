@@ -69,8 +69,9 @@ Settings window --> Draft --> render (config, edits anchor.toml in place)
   to EVE clients by process id, and sets each session's mixer level; it only
   writes when the level differs. No session-notification callbacks, so no
   COM objects are implemented. On exit every EVE session goes back to 100%.
-- **Performance gates** (`crates/app/tests/perf_gates.rs`): startup time,
-  idle CPU and working set with eight fake clients, in CI.
+- **Performance gates** (`crates/app/tests/perf_gates.rs`): idle CPU
+  and working set with eight fake clients, in CI. Startup time is printed
+  but not gated: on shared CI machines it varies with load.
 
 ## Deviations from plan v0.5 (deliberate)
 
