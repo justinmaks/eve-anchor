@@ -105,3 +105,40 @@ pub fn client_size(h: Hwnd) -> Option<(i32, i32)> {
     unsafe { GetClientRect(h.raw(), &mut r).ok()? };
     Some((r.right - r.left, r.bottom - r.top))
 }
+
+/// CPU time used so far (user + kernel, in milliseconds) and the current
+/// working set (bytes) of a process. Used by the performance tests to
+/// measure Anchor itself. Same minimum access right as above.
+pub fn process_stats(pid: u32) -> Option<(u64, usize)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetProcessTimes;
+    // SAFETY: requests only PROCESS_QUERY_LIMITED_INFORMATION; handle is
+    // closed below on every path.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let mut mem = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: all out-pointers are valid locals; `cb` holds the struct size.
+    let (times, memory) = unsafe {
+        (
+            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user),
+            GetProcessMemoryInfo(handle, &mut mem, mem.cb),
+        )
+    };
+    // SAFETY: handle came from OpenProcess above and is used no further.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    times.ok()?;
+    memory.ok()?;
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(((ticks(kernel) + ticks(user)) / 10_000, mem.WorkingSetSize))
+}

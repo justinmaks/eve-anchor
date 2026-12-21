@@ -59,6 +59,12 @@ restore_minimized = true           # switching to a minimized client restores it
 hide_active_thumb = false          # hide the thumbnail of the client you are playing
 hide_when_eve_not_focused = false  # hide all thumbnails while EVE is not in front
 restore_layout_on_login = false    # move clients to their saved window positions on login
+minimize_inactive = false          # minimize the other clients when switching
+main_slot = false                  # move the client you switch to into the main slot
+cycle_skip_logged_out = true       # groups without members skip login-screen clients
+
+[audio]
+background_volume = 0              # % for clients not in front; 0 = muted, 100 = leave alone
 
 [thumbnails]
 default_size = [384, 216]          # new thumbnails, at 100% display scale
@@ -113,6 +119,25 @@ Notes:
   back to the Default positions), and moves client windows to that
   profile's saved positions, if it has any. Character hotkeys and profile
   hotkeys work in every profile. The active profile is remembered.
+- **Background audio** (`[audio] background_volume`): the client you are
+  playing has full volume; the others play at this percentage (0 = muted,
+  the default). It sets the per-app level you would see in the Windows
+  Volume Mixer, and Anchor puts every client back to full volume when it
+  exits. If Anchor is killed or crashes, clients stay at the lowered level
+  until Anchor runs again (or you raise them in the Volume Mixer). Use 100
+  to have Anchor leave audio alone; use EVE's own volume settings for
+  overall loudness.
+- **Main slot** (`main_slot`): right-click the thumbnail of a client that is
+  where you want your "main screen" and choose *Use this window as the main
+  slot*. With `main_slot = true`, whichever client you switch to is moved
+  there; the others stay where they are, behind it. Each profile can have
+  its own main slot (falling back to the Default one).
+- **Minimize inactive** (`minimize_inactive`): switching to a client
+  minimizes the others. Minimized EVE clients stop rendering, so their
+  thumbnails freeze until they are restored.
+- **Cycle groups without members** cycle every logged-in client; with
+  `cycle_skip_logged_out = false` they also include clients sitting at the
+  login screen. Groups with members only ever contain those characters.
 - **Zoom on hover**: rest the mouse on a thumbnail to see a larger live
   preview of the *whole* client next to it. It is another DWM thumbnail in
   its own window: it ignores the mouse and never takes focus.
@@ -132,6 +157,13 @@ w = 384
 h = 216
 
 [clients.Main Pilot]         # Default profile: client window position
+monitor = '\\.\DISPLAY1'
+x = 0
+y = 0
+w = 2560
+h = 1440
+
+[main_slot]                  # Default profile: main-slot rect (F19)
 monitor = '\\.\DISPLAY1'
 x = 0
 y = 0

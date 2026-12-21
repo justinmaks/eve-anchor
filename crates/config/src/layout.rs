@@ -6,6 +6,7 @@
 //!
 //! [thumbs.'Main Pilot']            # Default profile: thumbnail positions (F7)
 //! [clients.'Main Pilot']           # Default profile: client window rects (F11)
+//! [main_slot]                      # Default profile: main-slot rect (F19)
 //! [profiles.Mining.thumbs.'Main Pilot']
 //! [profiles.Mining.clients.'Main Pilot']
 //! ```
@@ -29,11 +30,13 @@ pub struct ProfileLayout {
     pub thumbs: BTreeMap<String, Placement>,
     /// Client window placement (F11).
     pub clients: BTreeMap<String, Placement>,
+    /// Where the active client goes in main-slot mode (F19).
+    pub main_slot: Option<Placement>,
 }
 
 impl ProfileLayout {
     pub fn is_empty(&self) -> bool {
-        self.thumbs.is_empty() && self.clients.is_empty()
+        self.thumbs.is_empty() && self.clients.is_empty() && self.main_slot.is_none()
     }
 }
 
@@ -63,6 +66,7 @@ fn read_profile(o: &mut Obj<'_>, e: &mut Errors) -> ProfileLayout {
     let mut p = ProfileLayout::default();
     read_map(o, e, "thumbs", &mut p.thumbs);
     read_map(o, e, "clients", &mut p.clients);
+    p.main_slot = placement(o, e, "main_slot");
     p
 }
 
@@ -141,18 +145,28 @@ impl Layout {
             .or_else(|| self.default.thumbs.get(name))
     }
 
+    /// Main-slot rect of `profile`, falling back to the Default profile's.
+    pub fn main_slot(&self, profile: Option<&str>) -> Option<&Placement> {
+        self.get(profile)
+            .and_then(|l| l.main_slot.as_ref())
+            .or(self.default.main_slot.as_ref())
+    }
+
     pub fn to_toml(&self) -> String {
         use toml_edit::{DocumentMut, Item, Table as TTable, value};
+        fn rect(p: &Placement) -> Item {
+            let mut t = TTable::new();
+            t.insert("monitor", value(p.monitor.clone()));
+            for (k, v) in [("x", p.x), ("y", p.y), ("w", p.w), ("h", p.h)] {
+                t.insert(k, value(i64::from(v)));
+            }
+            Item::Table(t)
+        }
         fn map(m: &BTreeMap<String, Placement>) -> Item {
             let mut out = TTable::new();
             out.set_implicit(true);
             for (name, p) in m {
-                let mut t = TTable::new();
-                t.insert("monitor", value(p.monitor.clone()));
-                for (k, v) in [("x", p.x), ("y", p.y), ("w", p.w), ("h", p.h)] {
-                    t.insert(k, value(i64::from(v)));
-                }
-                out.insert(name, Item::Table(t));
+                out.insert(name, rect(p));
             }
             Item::Table(out)
         }
@@ -162,6 +176,9 @@ impl Layout {
             }
             if !p.clients.is_empty() {
                 t.insert("clients", map(&p.clients));
+            }
+            if let Some(m) = &p.main_slot {
+                t.insert("main_slot", rect(m));
             }
         }
         let mut doc = DocumentMut::new();
@@ -219,9 +236,13 @@ mod tests {
             .thumbs
             .insert("Main Pilot".into(), p(r"\\.\DISPLAY1", 5));
         l.active_profile = Some("Mining".into());
+        l.default.main_slot = Some(p(r"\\.\DISPLAY1", 0));
+        l.get_mut(Some("Mining")).main_slot = Some(p(r"\\.\DISPLAY2", 7));
         let text = l.to_toml();
         assert_eq!(Layout::parse(&text).unwrap(), l);
         assert_eq!(l.thumb(Some("mining"), "Main Pilot").unwrap().x, 5);
+        assert_eq!(l.main_slot(Some("Mining")).unwrap().x, 7);
+        assert_eq!(l.main_slot(Some("Other")).unwrap().x, 0);
         // Falls back to the Default profile.
         assert_eq!(
             l.thumb(Some("Mining"), "Søren \"Q\" Ålesund").unwrap().x,

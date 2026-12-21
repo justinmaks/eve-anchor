@@ -51,9 +51,17 @@ Security team's post on overlays.
 - What Anchor does to an EVE window, in full: read its title and owning
   process image name, read its position and size, show it in DWM
   thumbnails, bring it to the foreground (restoring it if minimized), and
-  move/resize it to a position the user saved (client layouts, always the
-  user's own action or setting). Later milestones add per-process audio
-  volume.
+  move/resize it to a position the user saved (client layouts and the main
+  slot, always the user's own action or setting), minimize it (menu, or the
+  opt-in "minimize the other clients" when you switch), and set the Windows
+  mixer volume of its audio sessions.
+- Background audio (F20) uses the Windows audio session API, the same
+  per-app volume as the Windows Volume Mixer. Windows reports which process
+  owns each session; Anchor never opens the client process for it, sends it
+  nothing, and touches no client file. Every switch is still one window
+  coming to the front: audio follows the client you picked, nothing more.
+- The EVE settings-copy tool (plan F21) is not part of Anchor: Anchor writes
+  nothing into EVE's folders.
 - Zoom on hover (M2) is a second DWM thumbnail of the whole client in its
   own click-through, non-activating window: R3 and R5 hold for it as for
   thumbnails.

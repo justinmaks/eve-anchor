@@ -8,11 +8,13 @@
 //!
 //! What this crate does to *other* (EVE) windows, in full: read title,
 //! owning process name and client size; show a DWM thumbnail; bring to the
-//! foreground (restoring if minimized); minimize; move/resize (saved rect).
+//! foreground (restoring if minimized); minimize; move/resize (saved rect);
+//! set the Windows mixer volume of its audio sessions (F20).
 //!
 //! Threading: everything here is meant to be called from the single UI
 //! thread that runs [`run_message_loop`].
 
+mod audio;
 mod dialog;
 mod dispatch;
 mod dwm;
@@ -29,6 +31,7 @@ mod util;
 mod window;
 mod winevent;
 
+pub use audio::{AudioSession, AudioSessions};
 pub use dialog::{
     Control, ControlKind, DialogSpec, IDCANCEL, IDOK, choose_color, close_dialog, create_dialog,
     enable_control, focus_control, get_text, is_checked, set_checked, set_text, show_control,
@@ -46,7 +49,7 @@ pub use monitors::{MonitorInfo, monitors};
 pub use paint::{Frame, Rgb, TextAlign, TextArea, paint_frame};
 pub use query::{
     client_size, foreground_window, is_iconic, is_top_level_app_window, is_window,
-    process_image_name, top_level_windows, window_pid, window_title,
+    process_image_name, process_stats, top_level_windows, window_pid, window_title,
 };
 pub use shell::{open_folder, open_in_notepad};
 pub use tray::TrayIcon;

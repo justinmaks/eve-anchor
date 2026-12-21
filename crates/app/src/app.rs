@@ -15,8 +15,8 @@ use anchor_core::{
     parse_title,
 };
 use anchor_win::{
-    CursorKind, DirWatch, FocusOutcome, Handler, HotkeyRegistration, Hwnd, MenuItem, Rect,
-    Thumbnail, TrayEvent, TrayIcon, WinEvent, WinEventHooks, WinEventKind, WindowKind,
+    AudioSessions, CursorKind, DirWatch, FocusOutcome, Handler, HotkeyRegistration, Hwnd, MenuItem,
+    Rect, Thumbnail, TrayEvent, TrayIcon, WinEvent, WinEventHooks, WinEventKind, WindowKind,
     WindowMessage,
 };
 
@@ -45,6 +45,7 @@ const CMD_MINIMIZE: u32 = 2;
 const CMD_RESET_POS: u32 = 3;
 const CMD_SAVE_CLIENT: u32 = 4;
 const CMD_RESTORE_CLIENT: u32 = 5;
+const CMD_SET_MAIN_SLOT: u32 = 6;
 const CMD_OPEN_SETTINGS: u32 = 10;
 const CMD_RELOAD: u32 = 11;
 const CMD_OPEN_LOGS: u32 = 12;
@@ -77,6 +78,23 @@ fn label(title: &ClientTitle) -> &str {
 
 fn h(id: ClientId) -> Hwnd {
     Hwnd(id.0)
+}
+
+/// Next client after `current` in `ids`, wrapping around (or the first one
+/// if `current` is not in the list).
+fn step_ids(ids: &[ClientId], current: Option<ClientId>, dir: Direction) -> Option<ClientId> {
+    if ids.is_empty() {
+        return None;
+    }
+    let n = ids.len();
+    let i = match current.and_then(|c| ids.iter().position(|&x| x == c)) {
+        None => return Some(ids[0]),
+        Some(i) => i,
+    };
+    Some(match dir {
+        Direction::Forward => ids[(i + 1) % n],
+        Direction::Back => ids[(i + n - 1) % n],
+    })
 }
 
 fn plural(n: usize) -> &'static str {
@@ -171,6 +189,10 @@ pub struct App {
     /// An EVE client (or Anchor itself) is the foreground window.
     eve_in_front: bool,
     monitors: Vec<anchor_core::place::Monitor>,
+    /// F20: Windows audio sessions; `None` if the audio API is unavailable.
+    audio: Option<AudioSessions>,
+    /// Anchor has changed an EVE client's mixer volume (so it restores them).
+    audio_touched: bool,
     _watch: Option<DirWatch>,
     _hooks: WinEventHooks,
 }
@@ -247,6 +269,10 @@ impl App {
             pending: None,
             eve_in_front: false,
             monitors: thumbs::monitors(),
+            audio: AudioSessions::new()
+                .map_err(|e| log!("background audio control unavailable: {e}"))
+                .ok(),
+            audio_touched: false,
             _watch: watch,
             _hooks: hooks,
         };
@@ -414,6 +440,7 @@ impl App {
         self.refresh_visibility();
         self.invalidate_all();
         self.update_tip();
+        self.apply_audio();
         log!("settings applied");
         self.notify_hotkey_failures();
     }
@@ -601,6 +628,45 @@ impl App {
         self.notify("Window positions saved", &text, !skipped.is_empty());
     }
 
+    /// F19: remember where this client window is as the main slot of the
+    /// active profile.
+    fn set_main_slot(&mut self, id: ClientId) {
+        if anchor_win::is_iconic(h(id)) {
+            self.notify(
+                "Main slot not set",
+                "That client is minimized; restore it first.",
+                true,
+            );
+            return;
+        }
+        let Some(r) = anchor_win::window_rect(h(id)) else {
+            return;
+        };
+        let p = to_placement(to_core(r), &self.monitors);
+        log!(
+            "main slot ({}): {} {},{} {}x{}",
+            self.profile_label(),
+            p.monitor,
+            p.x,
+            p.y,
+            p.w,
+            p.h
+        );
+        let profile = self.profile.clone();
+        self.layout.get_mut(profile.as_deref()).main_slot = Some(p);
+        self.save_layout();
+        let hint = if self.settings.general.main_slot {
+            "The client you switch to will be moved here."
+        } else {
+            "Turn on main-slot mode in Settings (General) to use it."
+        };
+        self.notify(
+            &format!("Main slot set (profile {})", self.profile_label()),
+            hint,
+            false,
+        );
+    }
+
     // ----- clients and thumbnails ---------------------------------------
 
     /// Re-evaluate one top-level window after a create/show/rename event.
@@ -627,6 +693,7 @@ impl App {
                     self.restore_client(id, true);
                 }
                 self.update_tip();
+                self.apply_audio();
             }
             ClientEvent::Renamed { id, from, to } => {
                 log!(
@@ -654,6 +721,8 @@ impl App {
                 if let Some(t) = self.thumbs.get(&id) {
                     anchor_win::invalidate(t.host);
                 }
+                // A client usually opens its audio session around login.
+                self.apply_audio();
             }
             ClientEvent::Gone { id } => {
                 log!("client gone    {:?}", h(id));
@@ -689,7 +758,54 @@ impl App {
                         anchor_win::invalidate(t.host);
                     }
                 }
+                self.apply_audio();
             }
+        }
+    }
+
+    // ----- background audio (F20) ----------------------------------------
+
+    /// Mixer volume: full for the active EVE client, `background_volume`
+    /// for the others. At 100 Anchor leaves audio alone (and puts back what
+    /// it changed). Only EVE clients' sessions are touched.
+    fn apply_audio(&mut self) {
+        let Some(audio) = &self.audio else { return };
+        let pct = self.settings.audio.background_volume;
+        if pct >= 100 && !self.audio_touched {
+            return;
+        }
+        let active = self
+            .registry
+            .foreground()
+            .and_then(|id| anchor_win::window_pid(h(id)));
+        let eve: Vec<u32> = self
+            .registry
+            .ids()
+            .into_iter()
+            .filter_map(|id| anchor_win::window_pid(h(id)))
+            .collect();
+        let background = f32::from(pct) / 100.0;
+        for s in audio.sessions() {
+            if !eve.contains(&s.pid()) {
+                continue;
+            }
+            let want = if pct >= 100 || Some(s.pid()) == active {
+                1.0
+            } else {
+                background
+            };
+            if s.volume().is_none_or(|v| (v - want).abs() > 0.005) && !s.set_volume(want) {
+                log!("could not set the volume of EVE process {}", s.pid());
+            }
+        }
+        self.audio_touched = pct < 100;
+    }
+
+    /// Put every EVE client back to full mixer volume (on exit).
+    fn restore_audio(&mut self) {
+        if self.audio_touched {
+            self.settings.audio.background_volume = 100;
+            self.apply_audio();
         }
     }
 
@@ -906,6 +1022,31 @@ impl App {
             }
         }
 
+        // F19: the client you switch to goes into the main slot.
+        if self.settings.general.main_slot && outcome != FocusOutcome::Refused {
+            match self.layout.main_slot(self.profile.as_deref()) {
+                Some(slot) => {
+                    let (r, _) = resolve(slot, &self.monitors);
+                    let r = from_core(r);
+                    if anchor_win::window_rect(target) != Some(r) {
+                        anchor_win::place_client_window(target, r);
+                    }
+                }
+                None => log!(
+                    "main slot is on but not set yet: right-click a thumbnail, \"Use this window as the main slot\""
+                ),
+            }
+        }
+
+        // F13: the other clients are minimized (they stop rendering).
+        if self.settings.general.minimize_inactive && outcome != FocusOutcome::Refused {
+            for other in self.registry.ids() {
+                if other != id && !anchor_win::is_iconic(h(other)) {
+                    anchor_win::minimize_window(h(other));
+                }
+            }
+        }
+
         match outcome {
             FocusOutcome::AlreadyForeground => log!("switch via {via} -> {name}: already in front"),
             FocusOutcome::Refused => {
@@ -933,7 +1074,17 @@ impl App {
                 let Some(g) = self.settings.groups.iter().find(|g| g.name == group) else {
                     return;
                 };
-                // Empty members = every logged-in client, in detection order.
+                // Empty members = every client in detection order; clients
+                // at the login screen only if F15's skip is off.
+                if g.members.is_empty() && !self.settings.general.cycle_skip_logged_out {
+                    let ids = self.registry.ids();
+                    let next = step_ids(&ids, self.registry.foreground(), dir);
+                    match next {
+                        Some(id) => self.switch_to(id, "cycle"),
+                        None => log!("cycle {group}: no client is running"),
+                    }
+                    return;
+                }
                 let order: Vec<String> = if g.members.is_empty() {
                     self.registry
                         .ids()
@@ -1094,6 +1245,10 @@ impl App {
                 ));
             }
         }
+        items.push(MenuItem::item(
+            CMD_SET_MAIN_SLOT,
+            "Use this window as the main slot",
+        ));
         if saved_thumb {
             items.push(MenuItem::item(CMD_RESET_POS, "Forget thumbnail position"));
         }
@@ -1118,6 +1273,7 @@ impl App {
             Some(CMD_RESTORE_CLIENT) => {
                 self.restore_client(id, true);
             }
+            Some(CMD_SET_MAIN_SLOT) => self.set_main_slot(id),
             Some(CMD_RESET_POS) => {
                 if let Some(n) = &character {
                     self.layout.get_mut(profile.as_deref()).thumbs.remove(n);
@@ -1283,6 +1439,7 @@ impl App {
 
     fn exit(&mut self) {
         log!("exit requested");
+        self.restore_audio();
         self.settings_window = None;
         self.hide_zoom();
         self.tray = None; // remove the tray icon now (destructors may not run at exit)

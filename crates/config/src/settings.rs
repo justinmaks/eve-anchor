@@ -45,6 +45,20 @@ pub struct General {
     /// F11: move a client to its saved window position when that character
     /// logs in (or when Anchor starts).
     pub restore_layout_on_login: bool,
+    /// F13: minimize the other EVE clients when switching to one.
+    pub minimize_inactive: bool,
+    /// F19: move the client you switch to into the saved main-slot rect.
+    pub main_slot: bool,
+    /// F15: cycle groups without members skip clients at the login screen.
+    pub cycle_skip_logged_out: bool,
+}
+
+/// F20: audio of clients that are not in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audio {
+    /// Volume in percent for EVE clients other than the active one.
+    /// 100 = Anchor leaves audio alone; 0 = muted.
+    pub background_volume: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +174,7 @@ pub const DEFAULT_PROFILE: &str = "Default";
 pub struct Settings {
     pub general: General,
     pub thumbnails: Thumbnails,
+    pub audio: Audio,
     pub characters: Vec<Character>,
     pub groups: Vec<Group>,
     pub profiles: Vec<Profile>,
@@ -187,6 +202,12 @@ restore_minimized = true           # switching to a minimized client restores it
 hide_active_thumb = false          # hide the thumbnail of the client you are playing
 hide_when_eve_not_focused = false  # hide all thumbnails while EVE is not in front
 restore_layout_on_login = false    # move clients to their saved window positions on login
+minimize_inactive = false          # minimize the other clients when switching (minimized clients stop rendering)
+main_slot = false                  # move the client you switch to into the main slot (set it from a thumbnail's menu)
+cycle_skip_logged_out = true       # groups without members skip clients at the login screen
+
+[audio]
+background_volume = 0              # volume % of clients not in front; 0 = muted, 100 = leave audio alone
 
 [thumbnails]
 default_size = [384, 216]          # new thumbnails, at 100% display scale
@@ -236,8 +257,12 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "hide_active_thumb",
             "hide_when_eve_not_focused",
             "restore_layout_on_login",
+            "minimize_inactive",
+            "main_slot",
+            "cycle_skip_logged_out",
         ],
     ),
+    ("audio", &["background_volume"]),
     (
         "thumbnails",
         &[
@@ -412,11 +437,27 @@ impl Settings {
                 hide_active_thumb: get("hide_active_thumb", false),
                 hide_when_eve_not_focused: get("hide_when_eve_not_focused", false),
                 restore_layout_on_login: get("restore_layout_on_login", false),
+                minimize_inactive: get("minimize_inactive", false),
+                main_slot: get("main_slot", false),
+                cycle_skip_logged_out: get("cycle_skip_logged_out", true),
             };
             if let Some(g) = g {
                 g.finish(&mut e);
             }
             out
+        };
+
+        let audio = match r.table(&mut e, "audio") {
+            None => Audio {
+                background_volume: 0,
+            },
+            Some(mut a) => {
+                let v = a.int(&mut e, "background_volume", 0, 0..=100) as u8;
+                a.finish(&mut e);
+                Audio {
+                    background_volume: v,
+                }
+            }
         };
 
         let thumbnails = {
@@ -651,6 +692,7 @@ impl Settings {
             Ok(Settings {
                 general,
                 thumbnails,
+                audio,
                 characters,
                 groups,
                 profiles,
@@ -856,6 +898,25 @@ groups = ["mining"]
             e.contains("profiles[1].groups[0]: there is no group called \"Nope\""),
             "{e}"
         );
+    }
+
+    #[test]
+    fn m3_options() {
+        let d = Settings::default();
+        assert_eq!(d.audio.background_volume, 0);
+        assert!(d.general.cycle_skip_logged_out);
+        assert!(!d.general.minimize_inactive && !d.general.main_slot);
+        // Files from M2 (no [audio], no new keys) still parse to the defaults.
+        let old = Settings::parse("[general]\nrestore_minimized = true\n").unwrap();
+        assert_eq!(old.audio, d.audio);
+        let s = Settings::parse(
+            "[general]\nminimize_inactive = true\nmain_slot = true\n[audio]\nbackground_volume = 25\n",
+        )
+        .unwrap();
+        assert!(s.general.minimize_inactive && s.general.main_slot);
+        assert_eq!(s.audio.background_volume, 25);
+        assert!(errors("[audio]\nbackground_volume = 101\n").contains("out of range"));
+        assert!(errors("[general]\nbackground_volume = 5\n").contains("belongs under [audio]"));
     }
 
     #[test]

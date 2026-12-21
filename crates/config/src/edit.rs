@@ -19,6 +19,8 @@ pub struct Draft {
     pub snap_grid: i64,
     pub snap_distance: i64,
     pub zoom_on_hover: f64,
+    /// Percent, 0-100.
+    pub background_volume: i64,
     /// (colour "#RRGGBB", width)
     pub border_active: (String, i64),
     pub border_inactive: (String, i64),
@@ -68,6 +70,7 @@ impl Draft {
             snap_grid: t.snap_grid.into(),
             snap_distance: t.snap_distance.into(),
             zoom_on_hover: t.zoom_on_hover,
+            background_volume: s.audio.background_volume.into(),
             border_active: (
                 t.border_active.color.to_string(),
                 t.border_active.width.into(),
@@ -197,6 +200,12 @@ pub fn render(existing: &str, d: &Draft) -> String {
         "restore_layout_on_login",
         d.general.restore_layout_on_login,
     );
+    set(g, "minimize_inactive", d.general.minimize_inactive);
+    set(g, "main_slot", d.general.main_slot);
+    set(g, "cycle_skip_logged_out", d.general.cycle_skip_logged_out);
+
+    let a = section(&mut doc, "audio");
+    set(a, "background_volume", d.background_volume);
 
     let t = section(&mut doc, "thumbnails");
     let size: toml_edit::Array = [d.default_size.0, d.default_size.1].into_iter().collect();
@@ -298,6 +307,8 @@ mod tests {
         let user = "# my notes\nschema_version = 1\n\n[general]\nhide_active_thumb = false  # I like this\n";
         let mut d = Draft::from_settings(&Settings::parse(user).unwrap());
         d.general.hide_active_thumb = true;
+        d.general.main_slot = true;
+        d.background_volume = 30;
         d.zoom_on_hover = 2.5;
         d.characters.push(DraftCharacter {
             name: "Main Pilot".into(),
@@ -322,7 +333,8 @@ mod tests {
             "{out}"
         );
         let s = Settings::parse(&out).unwrap();
-        assert!(s.general.hide_active_thumb);
+        assert!(s.general.hide_active_thumb && s.general.main_slot);
+        assert_eq!(s.audio.background_volume, 30);
         assert_eq!(s.thumbnails.zoom_on_hover, 2.5);
         assert_eq!(s.characters[0].hotkey.unwrap().to_string(), "Ctrl+Alt+1");
         assert_eq!(s.groups[0].members, ["Main Pilot"]);

@@ -26,6 +26,10 @@ const G_RESTORE: u16 = 1101;
 const G_HIDE_ACTIVE: u16 = 1102;
 const G_HIDE_NOT_FOCUSED: u16 = 1103;
 const G_LAYOUT_ON_LOGIN: u16 = 1104;
+const G_MINIMIZE_INACTIVE: u16 = 1105;
+const G_MAIN_SLOT: u16 = 1106;
+const G_SKIP_LOGGED_OUT: u16 = 1107;
+const G_BG_VOLUME: u16 = 1108;
 
 // Thumbnails.
 const T_W: u16 = 1201;
@@ -72,8 +76,9 @@ const P_GROUPS: u16 = 1530;
 const P_ROWS: usize = 8;
 
 const PAGE_HELP: [&str; 5] = [
-    "Window positions are saved from the tray menu (Save all window positions) or a \
-     thumbnail's right-click menu. Each profile keeps its own positions.",
+    "Window positions: tray menu (Save all window positions) or a thumbnail's right-click \
+     menu, which also sets the main slot. Each profile keeps its own. Minimized clients \
+     stop rendering, so their thumbnails freeze.",
     "Sizes are in pixels at 100% display scale. Colours look like #3FA9F5; use Pick... \
      to choose one. Zoom shows a larger live preview while the mouse rests on a thumbnail.",
     "Hotkeys look like Ctrl+Alt+1 or F13. Letters and digits need Ctrl, Alt, Shift or Win. \
@@ -177,6 +182,18 @@ fn build() -> (DialogSpec, Vec<(usize, u16)>) {
             G_LAYOUT_ON_LOGIN,
             "Move clients to their saved window positions when they log in",
         ),
+        (
+            G_MINIMIZE_INACTIVE,
+            "Minimize the other clients when switching",
+        ),
+        (
+            G_MAIN_SLOT,
+            "Main slot: move the client you switch to into the main slot",
+        ),
+        (
+            G_SKIP_LOGGED_OUT,
+            "Cycle groups without members skip clients at the login screen",
+        ),
     ];
     for (i, (id, text)) in checks.into_iter().enumerate() {
         b.add(
@@ -187,6 +204,14 @@ fn build() -> (DialogSpec, Vec<(usize, u16)>) {
             (X0, 26 + 16 * i as i16, 300, 12),
         );
     }
+    b.label(
+        0,
+        "Volume of clients not in front (%, 0 = muted, 100 = leave alone):",
+        X0,
+        26 + 16 * 7 + 4,
+        230,
+    );
+    b.edit(0, G_BG_VOLUME, X0 + 234, 26 + 16 * 7 + 4, 30);
 
     // Thumbnails.
     let p = 1;
@@ -327,7 +352,7 @@ fn friendly(
             return (Some(*page), format!("{what}, row {row}{field}: {message}"));
         }
     }
-    let page = if path.starts_with("general") {
+    let page = if path.starts_with("general") || path.starts_with("audio") {
         Some(0)
     } else if path.starts_with("thumbnails") {
         Some(1)
@@ -418,7 +443,11 @@ impl SettingsWindow {
         anchor_win::set_checked(h, G_HIDE_ACTIVE, g.hide_active_thumb);
         anchor_win::set_checked(h, G_HIDE_NOT_FOCUSED, g.hide_when_eve_not_focused);
         anchor_win::set_checked(h, G_LAYOUT_ON_LOGIN, g.restore_layout_on_login);
+        anchor_win::set_checked(h, G_MINIMIZE_INACTIVE, g.minimize_inactive);
+        anchor_win::set_checked(h, G_MAIN_SLOT, g.main_slot);
+        anchor_win::set_checked(h, G_SKIP_LOGGED_OUT, g.cycle_skip_logged_out);
         let set = |id, v: String| anchor_win::set_text(h, id, &v);
+        set(G_BG_VOLUME, d.background_volume.to_string());
         set(T_W, d.default_size.0.to_string());
         set(T_H, d.default_size.1.to_string());
         set(T_GRID, d.snap_grid.to_string());
@@ -713,6 +742,10 @@ impl SettingsWindow {
                 Ok(n) => n,
                 Err(e) => return self.fail(Some(1), &e),
             };
+        let background_volume = match int(G_BG_VOLUME, "Background volume") {
+            Ok(v) => v,
+            Err(e) => return self.fail(Some(0), &e),
+        };
         let anchor = (0..6)
             .find(|i| anchor_win::is_checked(h, T_ANCHOR + i))
             .map_or(LabelAnchor::TopLeft, |i| LabelAnchor::ALL[i as usize]);
@@ -768,7 +801,11 @@ impl SettingsWindow {
                 hide_active_thumb: anchor_win::is_checked(h, G_HIDE_ACTIVE),
                 hide_when_eve_not_focused: anchor_win::is_checked(h, G_HIDE_NOT_FOCUSED),
                 restore_layout_on_login: anchor_win::is_checked(h, G_LAYOUT_ON_LOGIN),
+                minimize_inactive: anchor_win::is_checked(h, G_MINIMIZE_INACTIVE),
+                main_slot: anchor_win::is_checked(h, G_MAIN_SLOT),
+                cycle_skip_logged_out: anchor_win::is_checked(h, G_SKIP_LOGGED_OUT),
             },
+            background_volume,
             default_size,
             snap_grid,
             snap_distance,

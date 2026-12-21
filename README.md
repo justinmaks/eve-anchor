@@ -5,7 +5,7 @@ arranges client windows. Nothing else.** It never sends input to a game
 client, never reads client memory, and never draws one client into another.
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
-Status: **M2** (plan v0.5, section 12). Not for public use yet: builds are
+Status: **M3** (plan v0.5, section 9). Not for public use yet: builds are
 not code-signed yet.
 
 ## What it does
@@ -28,6 +28,10 @@ not code-signed yet.
 - **Profiles** (e.g. "PvP", "Mining"): each has its own active cycle groups,
   thumbnail positions and client window positions. Switch from the tray
   menu or a hotkey.
+- **Background audio**: only the client you are playing has sound; the
+  others are muted, or play at a volume you choose (Windows mixer level).
+- Optional **main slot**: the client you switch to moves into one fixed
+  "main screen" position. Optional: minimize the other clients on switch.
 - Optional: zoom a thumbnail while the mouse rests on it; hide the
   thumbnail of the client you are playing; hide all thumbnails while EVE is
   not in front.
@@ -91,6 +95,16 @@ cargo test -p anchor --features fake-eve --test fake_eve_e2e
 The `fake-eve` feature is for tests only; release builds never enable it
 (CI and the compliance script check this).
 
+Performance gates (startup, idle CPU, memory with eight fake clients) run
+in CI on an optimised build:
+
+```powershell
+cargo build --release -p fake-eve
+cargo test --release -p anchor --features fake-eve --test perf_gates -- --nocapture
+```
+
+The manual release checklist is in [docs/TESTING.md](docs/TESTING.md).
+
 ### Smart App Control
 
 On a PC with Windows Smart App Control on, freshly compiled unsigned
@@ -108,7 +122,7 @@ signing (planned).
 | `crates/win` | The only crate with `unsafe`: thin safe Win32/DWM/dialog wrappers. |
 | `crates/app` | The `anchor` binary: wiring, thumbnails, switching, profiles, tray, settings window. |
 | `crates/fake-eve` | Test harness that imitates EVE client windows. |
-| `docs/` | COMPLIANCE.md, ARCHITECTURE.md, CONFIG.md |
+| `docs/` | COMPLIANCE.md, ARCHITECTURE.md, CONFIG.md, TESTING.md |
 
 ## License
 

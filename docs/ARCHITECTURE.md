@@ -1,4 +1,4 @@
-# Architecture (M2)
+# Architecture (M3)
 
 One process, one UI thread running a Win32 message loop. Everything is event
 driven: one `EnumWindows` pass at startup, then out-of-context WinEvent hooks
@@ -63,6 +63,14 @@ Settings window --> Draft --> render (config, edits anchor.toml in place)
 - **Profiles** are app state, not settings: the active profile is stored in
   `layout.toml`. Switching re-registers hotkeys (only the profile's cycle
   groups), re-places thumbnails and applies saved client positions.
+- **Background audio** (F20): COM is initialised apartment-threaded on the
+  UI thread. On every foreground change (and login, settings change) Anchor
+  enumerates the audio sessions of all active playback devices, matches them
+  to EVE clients by process id, and sets each session's mixer level; it only
+  writes when the level differs. No session-notification callbacks, so no
+  COM objects are implemented. On exit every EVE session goes back to 100%.
+- **Performance gates** (`crates/app/tests/perf_gates.rs`): startup time,
+  idle CPU and working set with eight fake clients, in CI.
 
 ## Deviations from plan v0.5 (deliberate)
 
@@ -101,6 +109,12 @@ Settings window --> Draft --> render (config, edits anchor.toml in place)
   messages); hotkeys are typed as text, e.g. `Ctrl+Alt+1`, and validated on
   Save.
 - **EVE-O Preview import (F14)** was dropped from M2.
+- **Settings copy tool (F21)** was dropped from M3: it would be the only
+  feature writing into EVE's folders, and character IDs cannot be turned
+  into names without the network.
+- **No switch-latency gate in CI**: measuring it needs a synthesized hotkey
+  press, which the deny-list forbids even in tests. Every real switch logs
+  its latency instead.
 
 ## Known gaps
 
