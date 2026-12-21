@@ -1,0 +1,18 @@
+[package]
+name = "anchor-config"
+description = "Anchor settings (anchor.toml) and saved layout (layout.toml): parsing, validation, migration, atomic save"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anchor-core.workspace = true
+# toml_edit without serde: no build scripts or proc-macro DLLs in the build
+# (Smart App Control can block those on dev machines), and values are read by
+# hand, which gives precise error messages.
+toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
+
+[lints]
+workspace = true

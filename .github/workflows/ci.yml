@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the compiler; rustup on the runner installs it.
+      - run: rustup show
+      - name: Compliance deny-list
+        shell: pwsh
+        run: ./scripts/compliance-check.ps1
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # End-to-end against fake-eve.exe (a test build of Anchor that treats
+      # fake-eve windows as clients). Needs a desktop session; hosted Windows
+      # runners have one.
+      - run: cargo build -p fake-eve --locked
+      - run: cargo test -p anchor --features fake-eve --locked --test fake_eve_e2e -- --nocapture
+      - name: Release build (size check, under 8 MB; ignores fake clients)
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p anchor
+          $size = (Get-Item target/release/anchor.exe).Length
+          "anchor.exe: $([math]::Round($size / 1MB, 2)) MB"
+          if ($size -gt 8MB) { throw "anchor.exe exceeds 8 MB" }
+          $fake = Start-Process target/debug/fake-eve.exe -ArgumentList '2' -PassThru
+          Start-Sleep -Seconds 2
+          $out = & target/release/anchor.exe --list | Out-String
+          Stop-Process -Id $fake.Id
+          $out
+          if ($out -match 'TestPilot') { throw "release build treats fake-eve as an EVE client" }
+          $ver = & target/release/anchor.exe --version | Out-String
+          if ($ver -match 'TEST BUILD') { throw "release build has the fake-eve feature" }
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources

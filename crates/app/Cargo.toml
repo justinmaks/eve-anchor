@@ -1,0 +1,25 @@
+﻿[package]
+name = "anchor"
+description = "Anchor: a multibox client manager for EVE Online on Windows. Switches and arranges clients, nothing else."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "anchor"
+path = "src/main.rs"
+
+[features]
+# TEST ONLY: also treat windows of `fake-eve.exe` as EVE clients so the app
+# can be exercised without EVE. Never enabled in release builds (CI checks).
+fake-eve = []
+
+[dependencies]
+anchor-config.workspace = true
+anchor-core.workspace = true
+anchor-win.workspace = true
+
+[lints]
+workspace = true

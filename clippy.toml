@@ -1,0 +1,21 @@
+# Compliance guard (rules R1 and R4 in docs/COMPLIANCE.md).
+# Anchor switches and arranges windows. It never sends input to a game client,
+# never hooks input by default, and never touches another process's memory.
+# scripts/compliance-check.ps1 enforces the same list textually, including in
+# places clippy cannot see.
+disallowed-methods = [
+  { path = "windows::Win32::UI::Input::KeyboardAndMouse::SendInput", reason = "R1: never synthesize input" },
+  { path = "windows::Win32::UI::Input::KeyboardAndMouse::keybd_event", reason = "R1: never synthesize input" },
+  { path = "windows::Win32::UI::Input::KeyboardAndMouse::mouse_event", reason = "R1: never synthesize input" },
+  { path = "windows::Win32::UI::WindowsAndMessaging::PostMessageW", reason = "R1: no messages to other windows" },
+  { path = "windows::Win32::UI::WindowsAndMessaging::SendMessageW", reason = "R1: no messages to other windows" },
+  { path = "windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW", reason = "R1: no messages to other windows" },
+  { path = "windows::Win32::UI::WindowsAndMessaging::SendNotifyMessageW", reason = "R1: no messages to other windows" },
+  { path = "windows::Win32::UI::WindowsAndMessaging::SetWindowsHookExW", reason = "No input hooks by default (F16 is opt-in, later)" },
+  # allow-invalid: these live in a windows-crate feature Anchor does not
+  # enable, so they cannot even be named today. Kept so enabling that feature
+  # later still trips the lint. The text scan covers them regardless.
+  { path = "windows::Win32::System::Diagnostics::Debug::ReadProcessMemory", reason = "R4: never read client memory", allow-invalid = true },
+  { path = "windows::Win32::System::Diagnostics::Debug::WriteProcessMemory", reason = "R4: never write client memory", allow-invalid = true },
+  { path = "windows::Win32::System::Threading::CreateRemoteThread", reason = "R4: no injection" },
+]

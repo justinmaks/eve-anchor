@@ -1,0 +1,45 @@
+name: release
+
+# Releases are built only from version tags, only in CI.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write        # create the GitHub release
+      id-token: write        # build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - name: Compliance deny-list
+        shell: pwsh
+        run: ./scripts/compliance-check.ps1
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p anchor
+      # TODO(M2): code signing via SignPath Foundation or Azure Trusted Signing.
+      # Unsigned builds trigger SmartScreen; do not announce a public alpha
+      # until this step exists.
+      - name: Checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/anchor.exe dist/anchor.exe
+          $h = (Get-FileHash dist/anchor.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  anchor.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/anchor.exe
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: gh release create "${{ github.ref_name }}" dist/anchor.exe dist/SHA256SUMS.txt --prerelease --title "${{ github.ref_name }}" --notes "See CHANGELOG. Verify with SHA256SUMS.txt and 'gh attestation verify anchor.exe -R ${{ github.repository }}'."

@@ -1,0 +1,5 @@
+/target
+*.log
+*.pdb
+# Local config used while developing; real config lives in %APPDATA%\Anchor
+/anchor.toml
