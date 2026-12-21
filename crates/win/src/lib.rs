@@ -13,6 +13,7 @@
 //! Threading: everything here is meant to be called from the single UI
 //! thread that runs [`run_message_loop`].
 
+mod dialog;
 mod dispatch;
 mod dwm;
 mod filewatch;
@@ -28,6 +29,11 @@ mod util;
 mod window;
 mod winevent;
 
+pub use dialog::{
+    Control, ControlKind, DialogSpec, IDCANCEL, IDOK, choose_color, close_dialog, create_dialog,
+    enable_control, focus_control, get_text, is_checked, set_checked, set_text, show_control,
+    show_dialog,
+};
 pub use dispatch::{
     Handler, TrayEvent, WindowMessage, install_handler, post_quit, run_message_loop,
 };
@@ -51,7 +57,8 @@ pub use window::{
     CursorKind, Rect, WindowKind, create_window, cursor_pos, destroy_window, drag_threshold,
     enable_per_monitor_dpi_v2, hide_window, invalidate, is_visible, kill_timer, minimize_window,
     move_window, place_client_window, release_capture, set_capture, set_cursor, set_timer,
-    set_title, set_window_rect, show_no_activate, system_dpi, window_dpi, window_rect, work_area,
+    set_title, set_window_rect, show_no_activate, system_dpi, track_mouse, window_dpi, window_rect,
+    work_area, work_area_for,
 };
 pub use winevent::{WinEvent, WinEventHooks, WinEventKind};
 

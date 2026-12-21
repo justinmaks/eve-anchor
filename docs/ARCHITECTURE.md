@@ -1,4 +1,4 @@
-# Architecture (M1)
+# Architecture (M2)
 
 One process, one UI thread running a Win32 message loop. Everything is event
 driven: one `EnumWindows` pass at startup, then out-of-context WinEvent hooks
@@ -12,11 +12,15 @@ Crates: `core` (pure logic) and `config` (file formats) have no Win32 and are
 unit tested; `win` wraps Win32; `app` wires them together.
 
 ```
-WinEvent hooks â”€â”€> App::on_win_event â”€â”€> ClientRegistry (core) â”€â”€> ClientEvent
-                                                             â”‚
-WM_HOTKEY / click â”€â”€> next_in_cycle (core) â”€â”€> focus_window (win)
-                                                             â”‚
-ClientEvent â”€â”€> thumbnail windows + DWM thumbnails (win) <â”€â”€â”€â”˜
+WinEvent hooks --> App::on_win_event --> ClientRegistry (core) --> ClientEvent
+                                                                      |
+WM_HOTKEY / click --> next_in_cycle (core) --> focus_window (win)     |
+                                                                      v
+                          thumbnail windows + DWM thumbnails (win) <--+
+
+Settings window --> Draft --> render (config, edits anchor.toml in place)
+                          --> Settings::parse (same validation as the file)
+                          --> write_atomic --> App::apply_settings
 ```
 
 ## Rules the code follows
@@ -31,65 +35,75 @@ ClientEvent â”€â”€> thumbnail windows + DWM thumbnails (win) <â”€
 - **No messages to other windows.** Titles are read with `GetWindowTextW`,
   which for another process's window reads the cached caption and never
   blocks on a hung client.
+- **No `SendMessage` at all**, not even to Anchor's own controls (the
+  deny-list has no allow-list). So the settings window is a dialog built
+  from an in-memory template and uses only the dialog helper functions; it
+  has edit boxes, check boxes, radio buttons and push buttons, and no list,
+  combo, tab or hotkey controls (those are driven by messages). Lists are
+  pages of rows.
 - **Thumbnails show the whole client** (R3): the DWM wrapper has no way to set
-  a source rectangle.
+  a source rectangle. Zoom on hover is a second full-client DWM thumbnail in
+  a click-through, non-activating, topmost window.
 - **Re-entrancy:** the handler lives in a `RefCell`. A nested window message
-  goes to `DefWindowProcW`, and a nested window event is queued and delivered
-  right after. Panics never unwind across FFI.
+  goes to `DefWindowProcW` (or the dialog manager's default), and a nested
+  window event is queued and delivered right after. Panics never unwind
+  across FFI.
 - **Crash safety:** Anchor never changes EVE windows' styles or topmost
   flags. All of its own windows die with its process.
 - **What Anchor does to an EVE window, in full:** read its title, process
-  name and size; show a DWM thumbnail of it; make it the foreground window
-  (restoring it if minimized); minimize it (menu); move/resize it to a
-  configured `client_rect` when restoring. Window-management calls on
+  name, position and size; show DWM thumbnails of it; make it the foreground
+  window (restoring it if minimized); minimize it (menu); move/resize it to
+  a position the user saved or configured. Window-management calls on
   client windows are asynchronous (`ShowWindowAsync`,
   `SWP_ASYNCWINDOWPOS`), so a hung client can never freeze Anchor.
 - **Switch confirmation:** `SetForegroundWindow` returning success is
   trusted; the switch is logged as confirmed when the foreground event for
   that window arrives (with the real latency), or as not confirmed after
-  1 s. M0 checked `GetForegroundWindow` immediately, which for a window on
-  another thread can still show the old window, so it took the fallback
-  path on every switch.
+  1 s.
+- **Profiles** are app state, not settings: the active profile is stored in
+  `layout.toml`. Switching re-registers hotkeys (only the profile's cycle
+  groups), re-places thumbnails and applies saved client positions.
 
 ## Deviations from plan v0.5 (deliberate)
 
 - **Border and label** are painted with GDI in a strip of the thumbnail
   window that the DWM thumbnail does not cover, instead of a second layered
-  window. Simpler, one window per client, same result. Revisit if labels
-  must overlap the preview.
+  window. Simpler, one window per client, same result.
 - **DPI awareness** (Per-Monitor V2) is set at startup with
   `SetProcessDpiAwarenessContext` instead of the embedded manifest
   (`assets/app.manifest` is kept for later). Embedding needed a build script,
   and Smart App Control blocks freshly built unsigned build-script exes.
-  64-bit exes already run asInvoker without a manifest.
+  64-bit exes already run asInvoker without a manifest. Without a manifest
+  the settings window uses the classic (unthemed) control look.
 - **No synthetic Alt fallback** for focus. Main path is
-  `SetForegroundWindow`; fallback is `AttachThreadInput`. The plan has the Alt
-  press off by default anyway, and leaving it out keeps the deny-list free of
-  exceptions.
+  `SetForegroundWindow`; fallback is `AttachThreadInput`.
 - **Windows-subsystem app** (no console window). When started from a
   terminal it attaches to that terminal, so `--list` and the log are
   visible there.
-- **Two files, not one** (M1): `anchor.toml` is the user's and is never
-  rewritten; thumbnail positions go to `layout.toml`. Rewriting one file
-  would have meant either losing the user's comments or a fragile
-  comment-preserving editor. See CONFIG.md.
+- **Two files, not one**: `anchor.toml` is the user's; positions and the
+  active profile go to `layout.toml`. The settings window edits
+  `anchor.toml` with `toml_edit`, which keeps comments, key order and the
+  formatting of values it does not change.
 - **`toml_edit` without serde**, parsed into a small value tree and
   validated by hand. The `serde`/`toml` default build runs a build script,
   which Smart App Control blocks on unsigned dev machines; hand validation
   also gives path-aware messages ("groups[0].next: ...") and rejects
-  unknown keys.
+  unknown keys, with a hint when a key is in the wrong section.
 - **No "close client" menu item.** Closing a window means sending it a
   message (`WM_CLOSE`), and sending messages to client windows is on the
-  deny-list with no exceptions. Use the client's own close button.
+  deny-list with no exceptions.
 - **Tray icon drawn in code** (`CreateIconIndirect`), because embedding an
   `.ico` resource needs a build script (see above).
 - **Fake-EVE harness takes timed actions from its command line**, not stdin
   commands: forwarding stdin from a reader thread into the message loop
   would need `PostThreadMessage`, which is on the deny-list.
+- **No hotkey-capture control** in the settings window (it needs
+  messages); hotkeys are typed as text, e.g. `Ctrl+Alt+1`, and validated on
+  Save.
+- **EVE-O Preview import (F14)** was dropped from M2.
 
 ## Known gaps
 
 - Thumbnails do not re-fit when a client is resized until the next repaint
   (no location-change hook, on purpose: it is high-frequency).
-- Settings are edited in `anchor.toml`; the settings window is M2.
-- Builds are unsigned (M2), so Smart App Control may block them.
+- Builds are not code-signed yet, so Smart App Control may block them.

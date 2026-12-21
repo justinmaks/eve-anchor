@@ -1,13 +1,15 @@
-//! M1 wiring. Decision logic lives in anchor-core, file formats in
+//! Wiring. Decision logic lives in anchor-core, file formats in
 //! anchor-config, Win32 in anchor-win; this module connects them.
 
 use std::collections::HashMap;
 use std::fs;
 use std::time::Instant;
 
-use anchor_config::{DEFAULT_SETTINGS, Layout, Settings, write_atomic};
+use anchor_config::{DEFAULT_PROFILE, DEFAULT_SETTINGS, Layout, Settings, write_atomic};
 use anchor_core::geom::{scale, slot_position};
-use anchor_core::place::{Zone, resolve, snap_position, snap_size, to_placement, zone_at};
+use anchor_core::place::{
+    Placement, Zone, resolve, snap_position, snap_size, to_placement, zone_at,
+};
 use anchor_core::{
     ClientEvent, ClientId, ClientRegistry, ClientTitle, Direction, Hotkey, next_in_cycle,
     parse_title,
@@ -20,6 +22,7 @@ use anchor_win::{
 
 use crate::log;
 use crate::paths::Paths;
+use crate::settings_ui::{SettingsOutcome, SettingsWindow};
 use crate::thumbs::{self, MAX_SIZE, MIN_SIZE, Thumb, from_core, to_core};
 
 const EVE_PROCESS: &str = "exefile.exe";
@@ -40,10 +43,16 @@ const HOTKEY_BASE: i32 = 100;
 const CMD_SWITCH: u32 = 1;
 const CMD_MINIMIZE: u32 = 2;
 const CMD_RESET_POS: u32 = 3;
+const CMD_SAVE_CLIENT: u32 = 4;
+const CMD_RESTORE_CLIENT: u32 = 5;
 const CMD_OPEN_SETTINGS: u32 = 10;
 const CMD_RELOAD: u32 = 11;
 const CMD_OPEN_LOGS: u32 = 12;
+const CMD_EDIT_FILE: u32 = 13;
+const CMD_SAVE_ALL_CLIENTS: u32 = 20;
+const CMD_RESTORE_ALL_CLIENTS: u32 = 21;
 const CMD_EXIT: u32 = 99;
+const CMD_PROFILE_BASE: u32 = 500;
 const CMD_CLIENT_BASE: u32 = 1000;
 
 fn is_eve_process(name: &str) -> bool {
@@ -70,6 +79,10 @@ fn h(id: ClientId) -> Hwnd {
     Hwnd(id.0)
 }
 
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 /// `--list`: print EVE clients and exit.
 pub fn print_clients() {
     let mut found = 0;
@@ -90,7 +103,12 @@ pub fn print_clients() {
 #[derive(Debug, Clone)]
 enum Action {
     Focus(String),
-    Cycle { group: String, dir: Direction },
+    Cycle {
+        group: String,
+        dir: Direction,
+    },
+    /// Switch to this profile, or back to Default if it is already active.
+    Profile(String),
 }
 
 #[derive(Debug)]
@@ -110,6 +128,22 @@ struct Drag {
     moved: bool,
 }
 
+/// F10: the enlarged preview shown while hovering a thumbnail.
+#[derive(Debug)]
+struct Zoom {
+    over: Hwnd,
+    window: Hwnd,
+    _dwm: Thumbnail,
+}
+
+impl Drop for Zoom {
+    fn drop(&mut self) {
+        // The DWM thumbnail field is dropped after this, which is harmless:
+        // unregistering a thumbnail of a destroyed window is a no-op.
+        anchor_win::destroy_window(self.window);
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     main: Hwnd,
@@ -118,14 +152,21 @@ pub struct App {
     /// Text of the settings file as last read, to ignore no-op change events.
     settings_text: Option<String>,
     layout: Layout,
+    /// Active profile; `None` = Default.
+    profile: Option<String>,
     registry: ClientRegistry,
     thumbs: HashMap<ClientId, Thumb>,
     host_to_client: HashMap<Hwnd, ClientId>,
     drag: Option<Drag>,
+    zoom: Option<Zoom>,
+    /// Thumbnail whose hover/leave we are tracking.
+    tracking: Option<Hwnd>,
     slots_used: usize,
     hotkeys: Vec<HotkeyRegistration>,
     actions: HashMap<i32, Action>,
+    hotkey_failures: Vec<String>,
     tray: Option<TrayIcon>,
+    settings_window: Option<SettingsWindow>,
     pending: Option<PendingSwitch>,
     /// An EVE client (or Anchor itself) is the foreground window.
     eve_in_front: bool,
@@ -154,7 +195,7 @@ fn load_layout(paths: &Paths) -> Layout {
 }
 
 impl App {
-    pub fn start(paths: Paths) -> Result<Self, String> {
+    pub fn start(paths: Paths, open_settings: bool) -> Result<Self, String> {
         fs::create_dir_all(&paths.dir)
             .map_err(|e| format!("cannot create {}: {e}", paths.dir.display()))?;
         let first_run = !paths.settings.exists();
@@ -190,21 +231,30 @@ impl App {
             settings,
             settings_text: text,
             layout,
+            profile: None,
             registry: ClientRegistry::new(),
             thumbs: HashMap::new(),
             host_to_client: HashMap::new(),
             drag: None,
+            zoom: None,
+            tracking: None,
             slots_used: 0,
             hotkeys: Vec::new(),
             actions: HashMap::new(),
+            hotkey_failures: Vec::new(),
             tray,
+            settings_window: None,
             pending: None,
             eve_in_front: false,
             monitors: thumbs::monitors(),
             _watch: watch,
             _hooks: hooks,
         };
-        let failures = app.register_hotkeys();
+        app.profile = app.valid_profile(app.layout.active_profile.clone());
+        if let Some(p) = &app.profile {
+            log!("profile: {p}");
+        }
+        app.register_hotkeys();
 
         // One full scan at startup, then purely event driven.
         for w in anchor_win::top_level_windows() {
@@ -219,11 +269,14 @@ impl App {
         } else if first_run {
             app.notify(
                 "Anchor is running",
-                "Find it in the notification area. Right-click the icon to open your settings.",
+                "Find it in the notification area. Right-click the icon for settings.",
                 false,
             );
         }
-        app.notify_hotkey_failures(&failures);
+        app.notify_hotkey_failures();
+        if open_settings {
+            app.open_settings();
+        }
         Ok(app)
     }
 
@@ -245,11 +298,14 @@ impl App {
         self.notify("Settings not applied", &format!("{first}{more}"), true);
     }
 
-    fn notify_hotkey_failures(&self, failures: &[String]) {
-        if !failures.is_empty() {
+    fn notify_hotkey_failures(&self) {
+        if !self.hotkey_failures.is_empty() {
             self.notify(
                 "Some hotkeys are taken",
-                &format!("Used by another program: {}", failures.join(", ")),
+                &format!(
+                    "Used by another program: {}",
+                    self.hotkey_failures.join(", ")
+                ),
                 true,
             );
         }
@@ -257,7 +313,10 @@ impl App {
 
     fn update_tip(&mut self) {
         let n = self.registry.len();
-        let tip = format!("Anchor: {n} EVE client{}", if n == 1 { "" } else { "s" });
+        let mut tip = format!("Anchor: {n} EVE client{}", plural(n));
+        if let Some(p) = &self.profile {
+            tip.push_str(&format!(" | profile {p}"));
+        }
         if let Some(t) = &mut self.tray {
             t.set_tip(&tip);
         }
@@ -265,9 +324,25 @@ impl App {
 
     // ----- settings ------------------------------------------------------
 
-    /// (Re-)register every hotkey from the settings. Returns the ones that
-    /// another program already owns.
-    fn register_hotkeys(&mut self) -> Vec<String> {
+    /// A profile name that exists in the settings (canonical spelling), or
+    /// `None` for Default.
+    fn valid_profile(&self, p: Option<String>) -> Option<String> {
+        let p = p?;
+        match self.settings.profile(&p) {
+            Some(found) => Some(found.name.clone()),
+            None => {
+                if !p.eq_ignore_ascii_case(DEFAULT_PROFILE) {
+                    log!("profile {p:?} no longer exists; using Default");
+                }
+                None
+            }
+        }
+    }
+
+    /// (Re-)register every hotkey from the settings and the active profile.
+    /// Failures (combination owned by another program) are kept for the
+    /// notification and the settings window.
+    fn register_hotkeys(&mut self) {
         self.hotkeys.clear(); // unregisters the old set (Drop)
         self.actions.clear();
         let mut wanted: Vec<(Hotkey, Action, String)> = Vec::new();
@@ -280,7 +355,11 @@ impl App {
                 ));
             }
         }
+        let profile = self.profile.as_deref();
         for g in &self.settings.groups {
+            if !self.settings.group_active(profile, &g.name) {
+                continue;
+            }
             for (hk, dir, what) in [
                 (g.next, Direction::Forward, "next"),
                 (g.prev, Direction::Back, "previous"),
@@ -292,6 +371,15 @@ impl App {
                     };
                     wanted.push((hk, action, format!("{what} in {}", g.name)));
                 }
+            }
+        }
+        for p in &self.settings.profiles {
+            if let Some(hk) = p.hotkey {
+                wanted.push((
+                    hk,
+                    Action::Profile(p.name.clone()),
+                    format!("profile {}", p.name),
+                ));
             }
         }
         let mut failures = Vec::new();
@@ -312,9 +400,22 @@ impl App {
             }
         }
         if self.actions.is_empty() && failures.is_empty() {
-            log!("no hotkeys configured (add them in anchor.toml); click thumbnails to switch");
+            log!("no hotkeys configured; click thumbnails to switch");
         }
-        failures
+        self.hotkey_failures = failures;
+    }
+
+    /// Use new settings (from the file or the settings window).
+    fn apply_settings(&mut self, s: Settings) {
+        self.settings = s;
+        self.profile = self.valid_profile(self.profile.clone());
+        self.register_hotkeys();
+        self.hide_zoom();
+        self.refresh_visibility();
+        self.invalidate_all();
+        self.update_tip();
+        log!("settings applied");
+        self.notify_hotkey_failures();
     }
 
     fn reload_settings(&mut self) {
@@ -326,17 +427,13 @@ impl App {
             }
         };
         if self.settings_text.as_deref() == Some(text.as_str()) {
-            return; // our own layout write, or a save without changes
+            return; // our own write, or a save without changes
         }
         self.settings_text = Some(text.clone());
         match Settings::parse(&text) {
             Ok(s) => {
-                self.settings = s;
-                let failures = self.register_hotkeys();
-                self.refresh_visibility();
-                self.invalidate_all();
                 log!("settings reloaded");
-                self.notify_hotkey_failures(&failures);
+                self.apply_settings(s);
             }
             Err(e) => {
                 log!("settings NOT applied, keeping previous settings:\n{e}");
@@ -345,10 +442,163 @@ impl App {
         }
     }
 
-    fn save_layout(&self) {
+    fn save_layout(&mut self) {
+        self.layout.active_profile = self.profile.clone();
         if let Err(e) = write_atomic(&self.paths.layout, &self.layout.to_toml()) {
             log!("could not save layout: {e}");
         }
+    }
+
+    // ----- profiles (F12) -------------------------------------------------
+
+    fn profile_label(&self) -> &str {
+        self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+    }
+
+    fn switch_profile(&mut self, to: Option<String>) {
+        let to = self.valid_profile(to);
+        if to == self.profile {
+            return;
+        }
+        self.profile = to;
+        log!("profile: {}", self.profile_label());
+        self.save_layout();
+        self.register_hotkeys();
+        // Thumbnails go to this profile's positions (or the Default ones).
+        self.place_all_thumbs();
+        // Client windows go to this profile's saved positions, if it has any.
+        let moved = self.restore_all_clients(false);
+        self.update_tip();
+        let detail = if moved > 0 {
+            format!("{moved} client window{} moved", plural(moved))
+        } else {
+            "Thumbnail layout and hotkeys switched".to_owned()
+        };
+        self.notify(
+            &format!("Profile: {}", self.profile_label()),
+            &detail,
+            false,
+        );
+        self.notify_hotkey_failures();
+    }
+
+    fn place_all_thumbs(&mut self) {
+        let profile = self.profile.as_deref();
+        for (id, t) in &mut self.thumbs {
+            if let Some(name) = self.registry.title(*id).and_then(ClientTitle::character)
+                && let Some(p) = self.layout.thumb(profile, name)
+            {
+                let (r, fallback) = resolve(p, &self.monitors);
+                anchor_win::set_window_rect(t.host, from_core(r));
+                t.fallback = fallback;
+                anchor_win::invalidate(t.host);
+            }
+        }
+    }
+
+    // ----- client window layouts (F11) ------------------------------------
+
+    /// Where `name`'s client window belongs: anchor.toml `client_rect` first,
+    /// then this profile's saved position, then the Default profile's.
+    fn client_target(&self, name: &str, include_default: bool) -> Option<Placement> {
+        if let Some(r) = self
+            .settings
+            .character(name)
+            .and_then(|c| c.client_rect.clone())
+        {
+            return Some(r);
+        }
+        let profile = self.profile.as_deref();
+        let own = self.layout.get(profile).and_then(|l| l.clients.get(name));
+        let fallback = if include_default || profile.is_none() {
+            self.layout.default.clients.get(name)
+        } else {
+            None
+        };
+        own.or(fallback).cloned()
+    }
+
+    /// Move one client to its saved window position. Returns whether it moved.
+    fn restore_client(&self, id: ClientId, include_default: bool) -> bool {
+        let Some(name) = self.registry.title(id).and_then(ClientTitle::character) else {
+            return false;
+        };
+        let Some(target) = self.client_target(name, include_default) else {
+            return false;
+        };
+        if anchor_win::is_iconic(h(id)) {
+            // Applied when the client is next restored (switch_to).
+            return false;
+        }
+        let (r, fallback) = resolve(&target, &self.monitors);
+        anchor_win::place_client_window(h(id), from_core(r));
+        if fallback {
+            log!(
+                "{name}: saved monitor {} not found, placed on the primary monitor",
+                target.monitor
+            );
+        }
+        true
+    }
+
+    fn restore_all_clients(&self, include_default: bool) -> usize {
+        self.registry
+            .ids()
+            .into_iter()
+            .filter(|&id| self.restore_client(id, include_default))
+            .count()
+    }
+
+    /// Remember where a client window is now. Returns the character name.
+    fn save_client(&mut self, id: ClientId) -> Result<String, String> {
+        let name = self
+            .registry
+            .title(id)
+            .and_then(ClientTitle::character)
+            .ok_or("a client on the login screen")?
+            .to_owned();
+        if anchor_win::is_iconic(h(id)) {
+            return Err(format!("{name} is minimized; restore it first"));
+        }
+        let r = anchor_win::window_rect(h(id)).ok_or("window is gone")?;
+        let p = to_placement(to_core(r), &self.monitors);
+        log!(
+            "saved window position of {name} ({}): {} {},{} {}x{}",
+            self.profile_label(),
+            p.monitor,
+            p.x,
+            p.y,
+            p.w,
+            p.h
+        );
+        let profile = self.profile.clone();
+        self.layout
+            .get_mut(profile.as_deref())
+            .clients
+            .insert(name.clone(), p);
+        Ok(name)
+    }
+
+    fn save_all_clients(&mut self) {
+        let mut saved = Vec::new();
+        let mut skipped = Vec::new();
+        for id in self.registry.ids() {
+            match self.save_client(id) {
+                Ok(n) => saved.push(n),
+                Err(e) => skipped.push(e),
+            }
+        }
+        self.save_layout();
+        let mut text = format!(
+            "Saved {} window position{} for profile {}.",
+            saved.len(),
+            plural(saved.len()),
+            self.profile_label()
+        );
+        if !skipped.is_empty() {
+            text.push_str(&format!(" Skipped: {}", skipped.join("; ")));
+        }
+        self.notify("Window positions saved", &text, !skipped.is_empty());
     }
 
     // ----- clients and thumbnails ---------------------------------------
@@ -373,6 +623,9 @@ impl App {
             ClientEvent::Added { id, title } => {
                 log!("client added   {:?} {}", h(id), label(&title));
                 self.add_thumb(id, &title);
+                if self.settings.general.restore_layout_on_login {
+                    self.restore_client(id, true);
+                }
                 self.update_tip();
             }
             ClientEvent::Renamed { id, from, to } => {
@@ -388,12 +641,15 @@ impl App {
                 // A client that logs in another character moves to that
                 // character's saved thumbnail position.
                 if let Some(name) = to.character()
-                    && let Some(p) = self.layout.thumbs.get(name)
+                    && let Some(p) = self.layout.thumb(self.profile.as_deref(), name)
                     && let Some(t) = self.thumbs.get_mut(&id)
                 {
                     let (r, fallback) = resolve(p, &self.monitors);
                     anchor_win::set_window_rect(t.host, from_core(r));
                     t.fallback = fallback;
+                }
+                if to.character().is_some() && self.settings.general.restore_layout_on_login {
+                    self.restore_client(id, true);
                 }
                 if let Some(t) = self.thumbs.get(&id) {
                     anchor_win::invalidate(t.host);
@@ -409,6 +665,12 @@ impl App {
                     if self.drag.as_ref().is_some_and(|d| d.host == t.host) {
                         self.drag = None;
                         anchor_win::release_capture();
+                    }
+                    if self.zoom.as_ref().is_some_and(|z| z.over == t.host) {
+                        self.zoom = None;
+                    }
+                    if self.tracking == Some(t.host) {
+                        self.tracking = None;
                     }
                     let host = t.host;
                     drop(t.dwm); // unregister before the host window goes
@@ -447,7 +709,9 @@ impl App {
     }
 
     fn add_thumb(&mut self, id: ClientId, title: &ClientTitle) {
-        let saved = title.character().and_then(|n| self.layout.thumbs.get(n));
+        let saved = title
+            .character()
+            .and_then(|n| self.layout.thumb(self.profile.as_deref(), n));
         let (rect, fallback) = match saved {
             Some(p) => {
                 let (r, fb) = resolve(p, &self.monitors);
@@ -504,15 +768,21 @@ impl App {
         let ids: Vec<ClientId> = self.thumbs.keys().copied().collect();
         for id in ids {
             let show = self.should_show(id);
-            if let Some(t) = self.thumbs.get_mut(&id)
-                && t.shown != show
-            {
-                t.shown = show;
-                if show {
-                    anchor_win::show_no_activate(t.host);
-                    anchor_win::invalidate(t.host);
-                } else {
-                    anchor_win::hide_window(t.host);
+            let Some(t) = self.thumbs.get_mut(&id) else {
+                continue;
+            };
+            if t.shown == show {
+                continue;
+            }
+            t.shown = show;
+            let host = t.host;
+            if show {
+                anchor_win::show_no_activate(host);
+                anchor_win::invalidate(host);
+            } else {
+                anchor_win::hide_window(host);
+                if self.zoom.as_ref().is_some_and(|z| z.over == host) {
+                    self.hide_zoom();
                 }
             }
         }
@@ -550,15 +820,64 @@ impl App {
     fn on_display_change(&mut self) {
         self.monitors = thumbs::monitors();
         log!("displays changed: {} monitor(s)", self.monitors.len());
-        for (id, t) in &mut self.thumbs {
-            if let Some(name) = self.registry.title(*id).and_then(ClientTitle::character)
-                && let Some(p) = self.layout.thumbs.get(name)
-            {
-                let (r, fallback) = resolve(p, &self.monitors);
-                anchor_win::set_window_rect(t.host, from_core(r));
-                t.fallback = fallback;
-            }
+        self.hide_zoom();
+        self.place_all_thumbs();
+    }
+
+    // ----- zoom on hover (F10) -------------------------------------------
+
+    fn hide_zoom(&mut self) {
+        self.zoom = None;
+    }
+
+    fn show_zoom(&mut self, host: Hwnd) {
+        let factor = self.settings.thumbnails.zoom_on_hover;
+        if factor <= 0.0 || self.drag.is_some() {
+            return;
         }
+        let Some(&id) = self.host_to_client.get(&host) else {
+            return;
+        };
+        let Some(r) = anchor_win::window_rect(host) else {
+            return;
+        };
+        let (sw, sh) = anchor_win::client_size(h(id)).unwrap_or((16, 9));
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        // Whole client at `factor` times the thumbnail width, keeping the
+        // client's aspect ratio, centred on the thumbnail and kept on screen.
+        let area = anchor_win::work_area_for(r);
+        let mut w = (f64::from(r.w) * factor) as i32;
+        let mut hh = (i64::from(w) * i64::from(sh) / i64::from(sw)) as i32;
+        if w > area.w || hh > area.h {
+            let k = (f64::from(area.w) / f64::from(w)).min(f64::from(area.h) / f64::from(hh));
+            w = (f64::from(w) * k) as i32;
+            hh = (f64::from(hh) * k) as i32;
+        }
+        let x = (r.x + r.w / 2 - w / 2).clamp(area.x, area.x + area.w - w);
+        let y = (r.y + r.h / 2 - hh / 2).clamp(area.y, area.y + area.h - hh);
+        let rect = Rect { x, y, w, h: hh };
+        self.hide_zoom();
+        let Ok(window) = anchor_win::create_window(WindowKind::Zoom, "Anchor zoom", rect) else {
+            return;
+        };
+        let Ok(dwm) = Thumbnail::register(window, h(id)) else {
+            anchor_win::destroy_window(window);
+            return;
+        };
+        let _ = dwm.show(Rect {
+            x: 0,
+            y: 0,
+            w,
+            h: hh,
+        });
+        anchor_win::show_no_activate(window);
+        self.zoom = Some(Zoom {
+            over: host,
+            window,
+            _dwm: dwm,
+        });
     }
 
     // ----- switching -----------------------------------------------------
@@ -572,15 +891,12 @@ impl App {
         let outcome = anchor_win::focus_window(target, restore);
         let name = self.registry.title(id).map(label).unwrap_or("?").to_owned();
 
-        // F22: put a restored client at its saved rect, if one is configured.
+        // F22/F11: put a restored client at its saved window position.
         if was_minimized
             && restore
-            && let Some(rect) = self
-                .settings
-                .character(&name)
-                .and_then(|c| c.client_rect.as_ref())
+            && let Some(rect) = self.client_target(&name, true)
         {
-            let (r, fallback) = resolve(rect, &self.monitors);
+            let (r, fallback) = resolve(&rect, &self.monitors);
             anchor_win::place_client_window(target, from_core(r));
             if fallback {
                 log!(
@@ -638,6 +954,13 @@ impl App {
                     Some(id) => self.switch_to(id, "cycle"),
                     None => log!("cycle {group}: no member is logged in"),
                 }
+            }
+            Action::Profile(name) => {
+                let back_to_default = self
+                    .profile
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&name));
+                self.switch_profile((!back_to_default).then_some(name));
             }
         }
     }
@@ -713,7 +1036,7 @@ impl App {
             self.switch_to(id, "click");
             return;
         }
-        // F7: remember where this character's thumbnail lives.
+        // F7: remember where this character's thumbnail lives (per profile).
         if let Some(name) = self
             .registry
             .title(id)
@@ -721,7 +1044,9 @@ impl App {
             .map(str::to_owned)
             && let Some(r) = anchor_win::window_rect(host)
         {
+            let profile = self.profile.clone();
             self.layout
+                .get_mut(profile.as_deref())
                 .thumbs
                 .insert(name, to_placement(to_core(r), &self.monitors));
             self.save_layout();
@@ -736,29 +1061,66 @@ impl App {
         let Some(&id) = self.host_to_client.get(&host) else {
             return;
         };
+        self.hide_zoom();
         let title = self.registry.title(id).cloned();
         let name = title.as_ref().map(label).unwrap_or("?").to_owned();
-        let saved = title
+        let character = title
             .as_ref()
             .and_then(ClientTitle::character)
-            .is_some_and(|n| self.layout.thumbs.contains_key(n));
+            .map(str::to_owned);
+        let profile = self.profile.clone();
+        let saved_thumb = character.as_deref().is_some_and(|n| {
+            self.layout
+                .get(profile.as_deref())
+                .is_some_and(|l| l.thumbs.contains_key(n))
+        });
+        let has_client_pos = character
+            .as_deref()
+            .is_some_and(|n| self.client_target(n, true).is_some());
         let mut items = vec![
             MenuItem::item(CMD_SWITCH, format!("Switch to {name}")),
             MenuItem::item(CMD_MINIMIZE, format!("Minimize {name}")),
             MenuItem::Separator,
         ];
-        if saved {
-            items.push(MenuItem::item(CMD_RESET_POS, "Forget saved position"));
+        if character.is_some() {
+            items.push(MenuItem::item(
+                CMD_SAVE_CLIENT,
+                "Save this window's position",
+            ));
+            if has_client_pos {
+                items.push(MenuItem::item(
+                    CMD_RESTORE_CLIENT,
+                    "Move window to saved position",
+                ));
+            }
         }
-        items.push(MenuItem::item(CMD_OPEN_SETTINGS, "Open settings file"));
+        if saved_thumb {
+            items.push(MenuItem::item(CMD_RESET_POS, "Forget thumbnail position"));
+        }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::item(CMD_OPEN_SETTINGS, "Settings..."));
         let cmd = anchor_win::popup_menu(self.main, &items, anchor_win::cursor_pos());
         self.invalidate_all(); // frames may not have repainted during the menu
         match cmd {
             Some(CMD_SWITCH) => self.switch_to(id, "menu"),
             Some(CMD_MINIMIZE) => anchor_win::minimize_window(h(id)),
+            Some(CMD_SAVE_CLIENT) => match self.save_client(id) {
+                Ok(n) => {
+                    self.save_layout();
+                    self.notify(
+                        "Window position saved",
+                        &format!("{n} (profile {})", self.profile_label()),
+                        false,
+                    );
+                }
+                Err(e) => self.notify("Window position not saved", &e, true),
+            },
+            Some(CMD_RESTORE_CLIENT) => {
+                self.restore_client(id, true);
+            }
             Some(CMD_RESET_POS) => {
-                if let Some(n) = title.as_ref().and_then(ClientTitle::character) {
-                    self.layout.thumbs.remove(n);
+                if let Some(n) = &character {
+                    self.layout.get_mut(profile.as_deref()).thumbs.remove(n);
                     self.save_layout();
                 }
                 let r = self.default_rect();
@@ -770,13 +1132,14 @@ impl App {
     }
 
     fn tray_menu(&mut self, at: (i32, i32)) {
+        self.hide_zoom();
         let ids = self.registry.ids();
         let n = ids.len();
         let mut items = vec![
             MenuItem::disabled(format!(
                 "Anchor {}: {n} EVE client{}",
                 env!("CARGO_PKG_VERSION"),
-                if n == 1 { "" } else { "s" }
+                plural(n)
             )),
             MenuItem::Separator,
         ];
@@ -790,9 +1153,33 @@ impl App {
         if n > 0 {
             items.push(MenuItem::Separator);
         }
+        // Profiles (F12): Default plus the configured ones; the active one
+        // is checked.
+        let mut profiles: Vec<Option<String>> = vec![None];
+        profiles.extend(self.settings.profiles.iter().map(|p| Some(p.name.clone())));
+        if profiles.len() > 1 {
+            for (i, p) in profiles.iter().enumerate() {
+                items.push(MenuItem::Item {
+                    id: CMD_PROFILE_BASE + i as u32,
+                    text: format!("Profile: {}", p.as_deref().unwrap_or(DEFAULT_PROFILE)),
+                    enabled: true,
+                    checked: *p == self.profile,
+                });
+            }
+            items.push(MenuItem::Separator);
+        }
         items.extend([
-            MenuItem::item(CMD_OPEN_SETTINGS, "Open settings file"),
-            MenuItem::item(CMD_RELOAD, "Reload settings"),
+            MenuItem::item(CMD_SAVE_ALL_CLIENTS, "Save all window positions"),
+            MenuItem::Item {
+                id: CMD_RESTORE_ALL_CLIENTS,
+                text: "Move windows to saved positions".into(),
+                enabled: n > 0,
+                checked: false,
+            },
+            MenuItem::Separator,
+            MenuItem::item(CMD_OPEN_SETTINGS, "Settings..."),
+            MenuItem::item(CMD_EDIT_FILE, "Edit settings file"),
+            MenuItem::item(CMD_RELOAD, "Reload settings file"),
             MenuItem::item(CMD_OPEN_LOGS, "Open log folder"),
             MenuItem::Separator,
             MenuItem::item(CMD_EXIT, "Exit Anchor"),
@@ -801,6 +1188,11 @@ impl App {
         self.invalidate_all();
         match cmd {
             Some(CMD_OPEN_SETTINGS) => self.open_settings(),
+            Some(CMD_EDIT_FILE) => {
+                if !anchor_win::open_in_notepad(&self.paths.settings) {
+                    log!("could not open {}", self.paths.settings.display());
+                }
+            }
             Some(CMD_RELOAD) => {
                 self.settings_text = None; // force a re-read
                 self.reload_settings();
@@ -808,7 +1200,17 @@ impl App {
             Some(CMD_OPEN_LOGS) => {
                 anchor_win::open_folder(&self.paths.logs);
             }
+            Some(CMD_SAVE_ALL_CLIENTS) => self.save_all_clients(),
+            Some(CMD_RESTORE_ALL_CLIENTS) => {
+                let moved = self.restore_all_clients(true);
+                log!("moved {moved} client window(s) to saved positions");
+            }
             Some(CMD_EXIT) => self.exit(),
+            Some(c) if (CMD_PROFILE_BASE..CMD_CLIENT_BASE).contains(&c) => {
+                if let Some(p) = profiles.get((c - CMD_PROFILE_BASE) as usize) {
+                    self.switch_profile(p.clone());
+                }
+            }
             Some(c) if c >= CMD_CLIENT_BASE => {
                 if let Some(&id) = ids.get((c - CMD_CLIENT_BASE) as usize)
                     && self.registry.contains(id)
@@ -820,14 +1222,69 @@ impl App {
         }
     }
 
-    fn open_settings(&self) {
-        if !anchor_win::open_in_notepad(&self.paths.settings) {
-            log!("could not open {}", self.paths.settings.display());
+    fn logged_in_names(&self) -> Vec<String> {
+        self.registry
+            .ids()
+            .into_iter()
+            .filter_map(|id| self.registry.title(id)?.character().map(str::to_owned))
+            .collect()
+    }
+
+    fn open_settings(&mut self) {
+        if let Some(w) = &self.settings_window {
+            w.bring_to_front();
+            return;
+        }
+        match SettingsWindow::open(
+            self.main,
+            &self.settings,
+            self.logged_in_names(),
+            &self.hotkey_failures,
+        ) {
+            Ok(w) => self.settings_window = Some(w),
+            Err(e) => {
+                log!("could not open the settings window ({e}); opening the file instead");
+                anchor_win::open_in_notepad(&self.paths.settings);
+            }
+        }
+    }
+
+    fn on_settings_command(&mut self, id: u16, code: u16) {
+        let names = self.logged_in_names();
+        // The draft is applied to the file as it is now, so edits made in
+        // a text editor meanwhile are kept.
+        let base = fs::read_to_string(&self.paths.settings)
+            .ok()
+            .or_else(|| self.settings_text.clone())
+            .unwrap_or_else(|| DEFAULT_SETTINGS.to_owned());
+        let Some(w) = self.settings_window.as_mut() else {
+            return;
+        };
+        match w.on_command(id, code, &names, &base) {
+            SettingsOutcome::Continue => {}
+            SettingsOutcome::Close => self.settings_window = None,
+            SettingsOutcome::Save { text, settings } => {
+                if let Err(e) = write_atomic(&self.paths.settings, &text) {
+                    if let Some(w) = self.settings_window.as_mut() {
+                        w.show_status(&format!("Could not save: {e}"));
+                    }
+                    return;
+                }
+                log!("settings saved from the settings window");
+                self.settings_text = Some(text);
+                self.apply_settings(*settings);
+                let failures = self.hotkey_failures.clone();
+                if let Some(w) = self.settings_window.as_mut() {
+                    w.saved(&failures);
+                }
+            }
         }
     }
 
     fn exit(&mut self) {
         log!("exit requested");
+        self.settings_window = None;
+        self.hide_zoom();
         self.tray = None; // remove the tray icon now (destructors may not run at exit)
         for (_, t) in self.thumbs.drain() {
             let host = t.host;
@@ -840,6 +1297,23 @@ impl App {
 
 impl Handler for App {
     fn on_message(&mut self, hwnd: Hwnd, msg: WindowMessage) -> Option<isize> {
+        if self
+            .settings_window
+            .as_ref()
+            .is_some_and(|w| w.hwnd() == hwnd)
+        {
+            return match msg {
+                WindowMessage::Command { id, code } => {
+                    self.on_settings_command(id, code);
+                    Some(1)
+                }
+                WindowMessage::Close => {
+                    self.on_settings_command(anchor_win::IDCANCEL, 0);
+                    Some(1)
+                }
+                _ => None,
+            };
+        }
         let is_thumb = self.host_to_client.contains_key(&hwnd);
         match msg {
             WindowMessage::Paint if is_thumb => {
@@ -909,6 +1383,7 @@ impl Handler for App {
                 Some(1)
             }
             WindowMessage::LButtonDown { .. } if is_thumb => {
+                self.hide_zoom();
                 let rect0 = anchor_win::window_rect(hwnd)?;
                 self.drag = Some(Drag {
                     host: hwnd,
@@ -920,10 +1395,26 @@ impl Handler for App {
                 anchor_win::set_capture(hwnd);
                 Some(0)
             }
-            WindowMessage::MouseMove { .. }
-                if self.drag.as_ref().is_some_and(|d| d.host == hwnd) =>
-            {
-                self.drag_to_cursor();
+            WindowMessage::MouseMove { .. } if is_thumb => {
+                if self.drag.as_ref().is_some_and(|d| d.host == hwnd) {
+                    self.drag_to_cursor();
+                } else if self.tracking != Some(hwnd) {
+                    anchor_win::track_mouse(hwnd);
+                    self.tracking = Some(hwnd);
+                }
+                Some(0)
+            }
+            WindowMessage::MouseHover if is_thumb => {
+                self.show_zoom(hwnd);
+                Some(0)
+            }
+            WindowMessage::MouseLeave if is_thumb => {
+                if self.tracking == Some(hwnd) {
+                    self.tracking = None;
+                }
+                if self.zoom.as_ref().is_some_and(|z| z.over == hwnd) {
+                    self.hide_zoom();
+                }
                 Some(0)
             }
             WindowMessage::LButtonUp { .. } if is_thumb => {

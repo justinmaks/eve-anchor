@@ -51,6 +51,9 @@ pub enum WindowKind {
     Thumbnail,
     /// Invisible top-level window: hotkeys, timers, tray, menus, broadcasts.
     Hidden,
+    /// Topmost, non-activating, click-through popup for the hover zoom
+    /// (F10): mouse input passes through to the thumbnail underneath.
+    Zoom,
     /// Ordinary top-level window (used by the fake-EVE test harness).
     App,
 }
@@ -108,6 +111,15 @@ pub fn create_window(kind: WindowKind, title: &str, rect: Rect) -> crate::Result
         // broadcasts Anchor needs (display changes, TaskbarCreated) and can
         // own popup menus.
         WindowKind::Hidden => (WS_EX_TOOLWINDOW, WS_POPUP, None),
+        WindowKind::Zoom => (
+            WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT
+                | windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED,
+            WS_POPUP,
+            None,
+        ),
         WindowKind::App => (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW, None),
     };
     let (x, y, w, h) = if kind == WindowKind::App && rect == Rect::default() {
@@ -137,6 +149,19 @@ pub fn create_window(kind: WindowKind, title: &str, rect: Rect) -> crate::Result
         )?
     };
     let h = Hwnd::from_raw(hwnd);
+    if kind == WindowKind::Zoom {
+        use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+        // SAFETY: our own layered window; fully opaque, layered only so that
+        // WS_EX_TRANSPARENT makes it click-through.
+        unsafe {
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            );
+        }
+    }
     KINDS.with(|k| k.borrow_mut().insert(h, kind));
     Ok(h)
 }
@@ -185,7 +210,7 @@ pub fn move_window(h: Hwnd, x: i32, y: i32) {
 
 /// Move and resize one of our topmost windows, keeping it topmost.
 pub fn set_window_rect(h: Hwnd, r: Rect) {
-    let after = if kind_of(h) == Some(WindowKind::Thumbnail) {
+    let after = if matches!(kind_of(h), Some(WindowKind::Thumbnail | WindowKind::Zoom)) {
         Some(HWND_TOPMOST)
     } else {
         None
@@ -378,4 +403,47 @@ pub fn place_client_window(h: Hwnd, r: Rect) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
+}
+
+/// Ask for `WindowMessage::MouseHover` (after the system hover delay) and
+/// `WindowMessage::MouseLeave` for one of our windows. Call again after each
+/// hover/leave to keep tracking.
+pub fn track_mouse(h: Hwnd) {
+    use windows::Win32::UI::Controls::HOVER_DEFAULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_HOVER | TME_LEAVE,
+        hwndTrack: h.raw(),
+        dwHoverTime: HOVER_DEFAULT,
+    };
+    // SAFETY: `t` is fully initialised and outlives the call; our own window.
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
+}
+
+/// The monitor work area (excluding the taskbar) containing `r`'s centre.
+pub fn work_area_for(r: Rect) -> Rect {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    let p = POINT {
+        x: r.x + r.w / 2,
+        y: r.y + r.h / 2,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid out-pointer; MONITOR_DEFAULTTONEAREST always returns a monitor.
+    unsafe {
+        let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(m, &mut info).as_bool() {
+            return info.rcWork.into();
+        }
+    }
+    work_area()
 }

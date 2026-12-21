@@ -159,6 +159,34 @@ impl<'a> Obj<'a> {
         }
     }
 
+    /// A number that may be written as `2` or `2.5`.
+    pub(crate) fn number(
+        &mut self,
+        e: &mut Errors,
+        key: &str,
+        default: f64,
+        range: RangeInclusive<f64>,
+    ) -> f64 {
+        let v = match self.get(key) {
+            None => return default,
+            Some(Value::Integer(i)) => *i as f64,
+            Some(Value::Float(f)) => *f,
+            Some(v) => {
+                self.wrong_type(e, key, "a number", v);
+                return default;
+            }
+        };
+        if range.contains(&v) {
+            v
+        } else {
+            e.push(
+                self.key_path(key),
+                format!("{v} is out of range ({} to {})", range.start(), range.end()),
+            );
+            default
+        }
+    }
+
     /// Optional string; `None` if missing or of the wrong type (reported).
     pub(crate) fn string(&mut self, e: &mut Errors, key: &str) -> Option<String> {
         match self.get(key) {

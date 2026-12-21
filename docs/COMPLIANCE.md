@@ -49,9 +49,20 @@ Security team's post on overlays.
 - Thumbnails are separate top-level windows owned by Anchor (R5). Anchor never
   changes an EVE window's styles or z-order flags.
 - What Anchor does to an EVE window, in full: read its title and owning
-  process image name, show it in a DWM thumbnail, bring it to the foreground
-  (restoring it if minimized). Later milestones add moving/resizing it
-  (layouts) and per-process audio volume.
+  process image name, read its position and size, show it in DWM
+  thumbnails, bring it to the foreground (restoring it if minimized), and
+  move/resize it to a position the user saved (client layouts, always the
+  user's own action or setting). Later milestones add per-process audio
+  volume.
+- Zoom on hover (M2) is a second DWM thumbnail of the whole client in its
+  own click-through, non-activating window: R3 and R5 hold for it as for
+  thumbnails.
+- The Settings window is a standard Windows dialog owned by Anchor. Because
+  the deny-list bans `SendMessage`/`PostMessage` outright (no allow-list,
+  even for Anchor's own windows), it uses only the dialog helper functions
+  (`SetDlgItemTextW`, `CheckDlgButton`, ...) on its own controls. Profile
+  switches and saved layouts move windows and change hotkeys; they never
+  send anything to a client.
 - No feature flag, config option or build setting relaxes any rule. The only
   test-only build feature (`fake-eve`) widens client *detection* so CI can run
   against the fake client; it never changes what Anchor does to a window.

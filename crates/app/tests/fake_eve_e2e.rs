@@ -98,7 +98,7 @@ fn anchor_tracks_fake_clients() {
         .find(|m| m.primary)
         .expect("a primary monitor");
     let mut layout = Layout::default();
-    layout.thumbs.insert(
+    layout.default.thumbs.insert(
         "TestPilot2".into(),
         Placement {
             monitor: primary.name.clone(),

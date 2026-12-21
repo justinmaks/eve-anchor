@@ -30,6 +30,8 @@ use crate::{Hwnd, WinEvent};
 pub(crate) const WM_TRAY: u32 = WM_APP + 1;
 const NIN_SELECT: u32 = 0x400; // WM_USER
 const NIN_KEYSELECT: u32 = 0x401;
+const WM_MOUSEHOVER: u32 = 0x02A1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
@@ -56,6 +58,10 @@ pub enum WindowMessage {
         x: i32,
         y: i32,
     },
+    /// The mouse rested on the window (see [`crate::track_mouse`]).
+    MouseHover,
+    /// The mouse left the window (see [`crate::track_mouse`]).
+    MouseLeave,
     RButtonUp {
         x: i32,
         y: i32,
@@ -82,6 +88,11 @@ pub enum WindowMessage {
         event: TrayEvent,
         x: i32,
         y: i32,
+    },
+    /// A settings-dialog control was used (`id`, notification `code`).
+    Command {
+        id: u16,
+        code: u16,
     },
     Close,
     Destroy,
@@ -184,6 +195,8 @@ fn decode(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<WindowMessage> {
         WM_LBUTTONUP => WindowMessage::LButtonUp { x, y },
         WM_MOUSEMOVE => WindowMessage::MouseMove { x, y },
         WM_RBUTTONUP => WindowMessage::RButtonUp { x, y },
+        WM_MOUSEHOVER => WindowMessage::MouseHover,
+        WM_MOUSELEAVE => WindowMessage::MouseLeave,
         WM_CAPTURECHANGED => WindowMessage::CaptureLost,
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => WindowMessage::SetCursor,
         WM_HOTKEY => WindowMessage::Hotkey {
@@ -220,6 +233,21 @@ fn decode(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<WindowMessage> {
     })
 }
 
+/// Hand a decoded message to the handler. `None` if unhandled, or if the
+/// handler is busy (re-entrant call).
+pub(crate) fn deliver(hwnd: Hwnd, m: WindowMessage) -> Option<isize> {
+    let r = guard(|| {
+        HANDLER.with(|h| match h.try_borrow_mut() {
+            Ok(mut slot) => slot
+                .as_mut()
+                .and_then(|handler| handler.on_message(hwnd, m)),
+            Err(_) => None,
+        })
+    });
+    drain_pending();
+    r
+}
+
 pub(crate) extern "system" fn wndproc(
     hwnd: HWND,
     msg: u32,
@@ -230,24 +258,13 @@ pub(crate) extern "system" fn wndproc(
     if msg == WM_MOUSEACTIVATE && kind_of(Hwnd::from_raw(hwnd)) == Some(WindowKind::Thumbnail) {
         return LRESULT(MA_NOACTIVATE as isize);
     }
-    let result = decode(msg, wparam, lparam).and_then(|m| {
-        guard(|| {
-            HANDLER.with(|h| match h.try_borrow_mut() {
-                Ok(mut slot) => slot
-                    .as_mut()
-                    .and_then(|handler| handler.on_message(Hwnd::from_raw(hwnd), m)),
-                Err(_) => None,
-            })
-        })
-    });
-    drain_pending();
+    let result = decode(msg, wparam, lparam).and_then(|m| deliver(Hwnd::from_raw(hwnd), m));
     match result {
         Some(r) => LRESULT(r),
         // SAFETY: forwarding the unmodified message to the default procedure.
         None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
-
 /// Run until [`post_quit`] is called. Returns the exit code.
 ///
 /// Waits on window messages and on registered handles at once, so the
@@ -276,6 +293,10 @@ pub fn run_message_loop() -> i32 {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == WM_QUIT {
                 return msg.wParam.0 as i32;
+            }
+            // Tab / Enter / Esc in the settings window.
+            if crate::dialog::dialog_message(&msg) {
+                continue;
             }
             // SAFETY: `msg` was just filled in by PeekMessageW.
             unsafe {

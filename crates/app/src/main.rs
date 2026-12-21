@@ -9,6 +9,7 @@
 mod app;
 mod log;
 mod paths;
+mod settings_ui;
 mod thumbs;
 
 use std::path::PathBuf;
@@ -21,18 +22,21 @@ USAGE:
 
 OPTIONS:
     --list               Print detected EVE clients and exit
+    --settings           Open the settings window on start
     --config-dir <DIR>   Use DIR for settings, layout and logs
     -V, --version        Print version and exit
     -h, --help           Show this help
 
-Anchor runs in the notification area (tray). Right-click the icon for the
-settings file, the log folder and Exit. Settings live in anchor.toml in
-%APPDATA%\\Anchor (or next to anchor.exe for portable use); Anchor reloads
-it when you save. Logs stay on this PC and are never uploaded.";
+Anchor runs in the notification area (tray). Right-click the icon for
+Settings, profiles, saved window positions, the log folder and Exit.
+Settings live in anchor.toml in %APPDATA%\\Anchor (or next to anchor.exe for
+portable use); Anchor reloads it when you save. Logs stay on this PC and are
+never uploaded.";
 
 #[derive(Debug, Default)]
 struct Args {
     list: bool,
+    settings: bool,
     config_dir: Option<PathBuf>,
 }
 
@@ -42,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.to_string_lossy().as_ref() {
             "--list" => args.list = true,
+            "--settings" => args.settings = true,
             "--config-dir" => {
                 let d = it.next().ok_or("--config-dir needs a folder")?;
                 args.config_dir = Some(PathBuf::from(d));
@@ -119,7 +124,7 @@ fn main() {
         Err(e) => fail(&format!("could not create single-instance mutex: {e}")),
     };
 
-    let code = match app::App::start(paths) {
+    let code = match app::App::start(paths, args.settings) {
         Ok(app) => {
             anchor_win::install_handler(Box::new(app));
             anchor_win::run_message_loop()

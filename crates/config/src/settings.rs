@@ -17,8 +17,14 @@ const MAX_NAME: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub u8, pub u8, pub u8);
 
+impl std::fmt::Display for Color {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{:02X}{:02X}{:02X}", self.0, self.1, self.2)
+    }
+}
+
 impl Color {
-    fn parse(s: &str) -> Option<Color> {
+    pub fn parse(s: &str) -> Option<Color> {
         let hex = s.strip_prefix('#')?;
         if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -36,6 +42,9 @@ pub struct General {
     pub hide_active_thumb: bool,
     /// F9: hide all thumbnails while no EVE client (or Anchor) is in front.
     pub hide_when_eve_not_focused: bool,
+    /// F11: move a client to its saved window position when that character
+    /// logs in (or when Anchor starts).
+    pub restore_layout_on_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +64,27 @@ pub enum LabelAnchor {
 }
 
 impl LabelAnchor {
-    fn parse(s: &str) -> Option<Self> {
+    pub const ALL: [LabelAnchor; 6] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "top-left" => Self::TopLeft,
             "top-center" => Self::TopCenter,
@@ -80,7 +109,7 @@ pub struct Label {
     pub anchor: LabelAnchor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Thumbnails {
     /// At 100% display scale.
     pub default_size: (i32, i32),
@@ -89,7 +118,12 @@ pub struct Thumbnails {
     pub border_active: Border,
     pub border_inactive: Border,
     pub label: Label,
+    /// F10: show a larger preview while hovering a thumbnail. 0 = off,
+    /// otherwise the scale factor (1.25 to 4).
+    pub zoom_on_hover: f64,
 }
+
+impl Eq for Thumbnails {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Character {
@@ -108,12 +142,27 @@ pub struct Group {
     pub members: Vec<String>,
 }
 
+/// F12: a named set of active cycle groups with its own thumbnail and client
+/// window layout. There is always an implicit profile called "Default".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    /// Switches to this profile.
+    pub hotkey: Option<Hotkey>,
+    /// Group names active in this profile. Empty = all groups.
+    pub groups: Vec<String>,
+}
+
+/// Name of the profile that always exists.
+pub const DEFAULT_PROFILE: &str = "Default";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub general: General,
     pub thumbnails: Thumbnails,
     pub characters: Vec<Character>,
     pub groups: Vec<Group>,
+    pub profiles: Vec<Profile>,
 }
 
 impl Default for Settings {
@@ -122,11 +171,12 @@ impl Default for Settings {
     }
 }
 
-/// Written once, when no `anchor.toml` exists. Anchor never rewrites it.
-pub const DEFAULT_SETTINGS: &str = r##"# Anchor settings.
+/// Written when no `anchor.toml` exists. After that, Anchor only writes the
+/// file when you click Save in the settings window (keeping your comments).
+pub const DEFAULT_SETTINGS: &str = r##"# Anchor settings. Edit here or in the settings window (tray menu).
 # Anchor reloads this file as soon as you save it. If something is wrong,
 # it keeps the previous settings and tells you what to fix (tray balloon and
-# log). Anchor never writes to this file again after creating it.
+# log). The settings window keeps your comments when it saves.
 #
 # Anchor switches and arranges EVE clients. It never sends input to a client.
 
@@ -136,6 +186,7 @@ schema_version = 1
 restore_minimized = true           # switching to a minimized client restores it
 hide_active_thumb = false          # hide the thumbnail of the client you are playing
 hide_when_eve_not_focused = false  # hide all thumbnails while EVE is not in front
+restore_layout_on_login = false    # move clients to their saved window positions on login
 
 [thumbnails]
 default_size = [384, 216]          # new thumbnails, at 100% display scale
@@ -145,6 +196,7 @@ border_active = { color = "#3FA9F5", width = 3 }
 border_inactive = { color = "#303030", width = 3 }
 label = { font = "Segoe UI", size = 10, color = "#FFFFFF", anchor = "top-left" }
 # label anchors: top-left, top-center, top-right, bottom-left, bottom-center, bottom-right
+zoom_on_hover = 0                  # larger preview while hovering, e.g. 2; 0 = off
 
 # Per-character hotkeys. No hotkeys are bound until you add them.
 # Modifiers: Ctrl, Alt, Shift, Win. Keys: A-Z, 0-9, F1-F24, Num0-Num9, ...
@@ -164,7 +216,76 @@ label = { font = "Segoe UI", size = 10, color = "#FFFFFF", anchor = "top-left" }
 # next = "Ctrl+Alt+F1"
 # prev = "Ctrl+Alt+F2"
 # members = ["Main Pilot", "Tackle Alt", "Scout Alt"]
+
+# Profiles: switch between sets of cycle groups, each with its own
+# thumbnail and client window layout (tray menu or hotkey). "Default"
+# always exists. An empty groups list means every group.
+#
+# [[profiles]]
+# name = "Mining"
+# hotkey = "Ctrl+Alt+F12"
+# groups = ["Mining"]
 "##;
+
+/// Every known key per section, to point a misplaced setting at its home.
+const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "general",
+        &[
+            "restore_minimized",
+            "hide_active_thumb",
+            "hide_when_eve_not_focused",
+            "restore_layout_on_login",
+        ],
+    ),
+    (
+        "thumbnails",
+        &[
+            "default_size",
+            "snap_grid",
+            "snap_distance",
+            "border_active",
+            "border_inactive",
+            "label",
+            "zoom_on_hover",
+        ],
+    ),
+    ("characters", &["name", "hotkey", "client_rect"]),
+    ("groups", &["name", "next", "prev", "members"]),
+    ("profiles", &["name", "hotkey", "groups"]),
+];
+
+/// "unknown setting" errors for a key that exists in another section get a
+/// pointer to where it belongs.
+fn add_hints(e: &mut Errors) {
+    for err in &mut e.0 {
+        if !err.message.starts_with("unknown setting") {
+            continue;
+        }
+        let (section, key) = match err.path.rsplit_once('.') {
+            Some((s, k)) => (s.split(['.', '[']).next().unwrap_or(""), k),
+            None => ("", err.path.as_str()),
+        };
+        let home = KNOWN_KEYS
+            .iter()
+            .find(|(s, keys)| *s != section && keys.contains(&key));
+        if let Some((s, _)) = home {
+            let header = if matches!(*s, "characters" | "groups" | "profiles") {
+                format!("[[{s}]]")
+            } else {
+                format!("[{s}]")
+            };
+            err.message = format!(
+                "this setting belongs under {header}, not {}",
+                if section.is_empty() {
+                    "at the top of the file".to_owned()
+                } else {
+                    format!("[{section}]")
+                }
+            );
+        }
+    }
+}
 
 fn color(o: &mut Obj<'_>, e: &mut Errors, key: &str, default: Color) -> Color {
     match o.string(e, key) {
@@ -290,6 +411,7 @@ impl Settings {
                 restore_minimized: get("restore_minimized", true),
                 hide_active_thumb: get("hide_active_thumb", false),
                 hide_when_eve_not_focused: get("hide_when_eve_not_focused", false),
+                restore_layout_on_login: get("restore_layout_on_login", false),
             };
             if let Some(g) = g {
                 g.finish(&mut e);
@@ -316,6 +438,7 @@ impl Settings {
                     color: Color(0xFF, 0xFF, 0xFF),
                     anchor: LabelAnchor::TopLeft,
                 },
+                zoom_on_hover: 0.0,
             };
             match r.table(&mut e, "thumbnails") {
                 None => defaults,
@@ -339,6 +462,14 @@ impl Settings {
                     };
                     let snap_grid = t.int(&mut e, "snap_grid", 8, 0..=256) as i32;
                     let snap_distance = t.int(&mut e, "snap_distance", 12, 0..=256) as i32;
+                    let mut zoom_on_hover = t.number(&mut e, "zoom_on_hover", 0.0, 0.0..=4.0);
+                    if zoom_on_hover > 0.0 && zoom_on_hover < 1.25 {
+                        e.push(
+                            "thumbnails.zoom_on_hover",
+                            "use 0 (off) or a scale from 1.25 to 4",
+                        );
+                        zoom_on_hover = 0.0;
+                    }
                     let border_active =
                         border(&mut t, &mut e, "border_active", defaults.border_active);
                     let border_inactive =
@@ -384,6 +515,7 @@ impl Settings {
                         border_active,
                         border_inactive,
                         label,
+                        zoom_on_hover,
                     }
                 }
             }
@@ -454,6 +586,43 @@ impl Settings {
                 }
             }
         }
+        let mut profiles: Vec<Profile> = Vec::new();
+        if let Some(items) = r.array(&mut e, "profiles") {
+            for mut p in tables(&mut e, "profiles", items) {
+                let path = p.key_path("name");
+                let name = p.required_string(&mut e, "name");
+                let hotkey = hotkey(&mut p, &mut e, "hotkey");
+                let groups_path = p.key_path("groups");
+                let pgroups = p
+                    .array(&mut e, "groups")
+                    .map(|a| strings(&mut e, &groups_path, a))
+                    .unwrap_or_default();
+                p.finish(&mut e);
+                for (i, g) in pgroups.iter().enumerate() {
+                    if !groups.iter().any(|x| x.name.eq_ignore_ascii_case(g)) {
+                        e.push(
+                            format!("{groups_path}[{i}]"),
+                            format!("there is no group called {g:?}"),
+                        );
+                    }
+                }
+                let Some(name) = name else { continue };
+                if name.trim().is_empty() || name.trim() != name || name.chars().count() > MAX_NAME
+                {
+                    e.push(path, format!("{name:?} is not a valid profile name"));
+                } else if name.eq_ignore_ascii_case(DEFAULT_PROFILE) {
+                    e.push(path, "\"Default\" always exists; pick another name");
+                } else if profiles.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                    e.push(path, format!("profile {name:?} is listed twice"));
+                } else {
+                    profiles.push(Profile {
+                        name,
+                        hotkey,
+                        groups: pgroups,
+                    });
+                }
+            }
+        }
         r.finish(&mut e);
 
         // The same combination cannot do two things.
@@ -474,6 +643,9 @@ impl Settings {
             claim(g.next, format!("groups[{i}].next"), &mut e);
             claim(g.prev, format!("groups[{i}].prev"), &mut e);
         }
+        for (i, p) in profiles.iter().enumerate() {
+            claim(p.hotkey, format!("profiles[{i}].hotkey"), &mut e);
+        }
 
         if e.is_empty() {
             Ok(Settings {
@@ -481,9 +653,27 @@ impl Settings {
                 thumbnails,
                 characters,
                 groups,
+                profiles,
             })
         } else {
+            add_hints(&mut e);
             Err(e)
+        }
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Is group `name` active in profile `profile` (None = Default)?
+    pub fn group_active(&self, profile: Option<&str>, group: &str) -> bool {
+        match profile.and_then(|p| self.profile(p)) {
+            None => true,
+            Some(p) => {
+                p.groups.is_empty() || p.groups.iter().any(|g| g.eq_ignore_ascii_case(group))
+            }
         }
     }
 
@@ -617,6 +807,55 @@ next = "Ctrl+Alt+1"
     #[test]
     fn syntax_errors_are_reported() {
         assert!(errors("[general\n").contains("not valid TOML"));
+    }
+
+    #[test]
+    fn misplaced_settings_point_to_their_section() {
+        let e = errors("[thumbnails]\nhide_active_thumb = true\n");
+        assert!(
+            e.contains("thumbnails.hide_active_thumb: this setting belongs under [general], not [thumbnails]"),
+            "{e}"
+        );
+        let e = errors("snap_grid = 4\n");
+        assert!(
+            e.contains("belongs under [thumbnails], not at the top"),
+            "{e}"
+        );
+        // A real typo keeps the typo message.
+        assert!(errors("[general]\nhide_activ_thumb = true\n").contains("unknown setting (typo?)"));
+    }
+
+    #[test]
+    fn profiles_and_zoom() {
+        let s = Settings::parse(
+            r#"
+[thumbnails]
+zoom_on_hover = 2.5
+[[groups]]
+name = "Mining"
+[[profiles]]
+name = "Mine"
+hotkey = "Ctrl+Alt+M"
+groups = ["mining"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.thumbnails.zoom_on_hover, 2.5);
+        assert_eq!(s.profiles[0].name, "Mine");
+        assert!(s.group_active(Some("mine"), "Mining"));
+        assert!(s.group_active(None, "Anything"));
+        let e = errors(
+            "[thumbnails]\nzoom_on_hover = 1.1\n[[profiles]]\nname = \"Default\"\n[[profiles]]\nname = \"X\"\ngroups = [\"Nope\"]\n",
+        );
+        assert!(e.contains("zoom_on_hover: use 0 (off)"), "{e}");
+        assert!(
+            e.contains("profiles[0].name: \"Default\" always exists"),
+            "{e}"
+        );
+        assert!(
+            e.contains("profiles[1].groups[0]: there is no group called \"Nope\""),
+            "{e}"
+        );
     }
 
     #[test]
