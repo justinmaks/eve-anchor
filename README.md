@@ -5,8 +5,8 @@ arranges client windows. Nothing else.** It never sends input to a game
 client, never reads client memory, and never draws one client into another.
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
-Status: **M3** (plan v0.5, section 9). Not for public use yet: builds are
-not code-signed yet.
+Status: **alpha**, for testers. Builds are not code-signed yet. See
+[CHANGELOG.md](CHANGELOG.md) for what each version contains.
 
 ## What it does
 
@@ -44,6 +44,57 @@ not code-signed yet.
 
 EVE must run windowed, fixed window or borderless. Exclusive fullscreen
 cannot show thumbnails.
+
+## Installing
+
+Needs 64-bit Windows 10 (21H2 or later) or Windows 11. There is no
+installer, and Anchor does not need administrator rights.
+
+1. Download `anchor.exe` and `SHA256SUMS.txt` from the
+   [Releases page](https://github.com/justinmaks/eve-anchor/releases) (if it
+   is empty, no version has been released yet). Do not use copies from
+   anywhere else.
+2. Check the download. In PowerShell, in the download folder, this must
+   print the same value as `SHA256SUMS.txt`:
+
+   ```powershell
+   (Get-FileHash .\anchor.exe -Algorithm SHA256).Hash.ToLower()
+   ```
+
+   With the [GitHub CLI](https://cli.github.com) you can also verify that
+   the file was built by this repository's release workflow:
+
+   ```powershell
+   gh attestation verify anchor.exe -R justinmaks/eve-anchor
+   ```
+
+3. Put `anchor.exe` in a folder of its own and run it.
+
+Because builds are unsigned, SmartScreen may show "Windows protected your
+PC". If the checks above passed and you want to go ahead, choose **More
+info**, then **Run anyway**. Smart App Control has no such option and may
+block Anchor completely; wait for a signed version rather than turning Smart
+App Control off.
+
+### First run
+
+1. Start your EVE clients in windowed or fixed-window mode, then Anchor. A
+   thumbnail appears for each client, and Anchor's icon is in the
+   notification area (it may be behind the `^` arrow).
+2. Click a thumbnail to switch to that client. Drag thumbnails where you
+   want them.
+3. Right-click the tray icon → **Settings...** to add hotkeys and cycle
+   groups. None are set to begin with.
+
+**Clients that are not in front are muted by default.** To change that, set
+their volume on the General page of the settings; 100 leaves audio alone.
+
+### Updating and removing
+
+To update, exit Anchor from its tray menu and replace `anchor.exe`. Your
+settings are kept. To remove it, exit from the tray menu (this also puts
+client volumes back to 100%), then delete `anchor.exe` and the
+`%APPDATA%\Anchor` folder.
 
 ## Settings
 
